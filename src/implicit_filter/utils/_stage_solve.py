@@ -23,6 +23,7 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 from jax.scipy.sparse.linalg import cg
+from jax.tree_util import Partial
 
 
 # tol and maxiter are traced, not static: they only enter the CG stopping test,
@@ -98,3 +99,53 @@ def apply_stage(data, ii, jj, c1, c2, x):
     """
     sx = jnp.zeros_like(x).at[ii].add(data * x[jj])
     return x + c1 * sx + c2 * jnp.zeros_like(x).at[ii].add(data * sx[jj])
+
+
+_RHS_ROUNDOFF_FLOOR = 100.0   # multiples of eps * || |A| |z| ||, see stage_solve_checked
+
+
+def stage_solve_checked(tts, data, ii, jj, s_diag, x0_pert, *, c1, c2, precond,
+                        tol, maxiter, verify, context):
+    """:func:`stage_solve` followed by the residual gate of the package.
+
+    ``verify`` is ``utils.verify_cg_convergence`` (origin/elements, merged
+    15.10.), passed in by the caller from its own module namespace so that
+    tests can replace it there (``monkeypatch.setattr(TF,
+    "verify_cg_convergence", ...)``). The gate recomputes the true residual of
+    this stage's system ``A x = b`` (``b = tts - A tts``, ``x = output - tts``)
+    and, if it misses ``tol``, runs one warm-started retry at ``tol/10`` with
+    the same operator and Jacobi diagonal, keeping the better iterate, or
+    raises SolverNotConvergedError (also for a non-finite right-hand side).
+    The retry runs jax's cg outside jit, i.e. it is compiled anew, but only
+    when it is needed.
+
+    Returns the output of the stage: the very array stage_solve returned when
+    the gate accepts its solution (bit for bit as without the gate), else
+    ``tts + x`` of the retried solution.
+    """
+    out = stage_solve(tts, data, ii, jj, s_diag, x0_pert, c1=c1, c2=c2,
+                      precond=precond, tol=tol, maxiter=maxiter)
+    apply_A = Partial(apply_stage, data, ii, jj, c1, c2)
+    b = tts - apply_A(tts)
+    # A right-hand side at the rounding level of its own computation (e.g. a
+    # constant field: S 1 = 0 up to rounding) makes every *relative* residual
+    # meaningless, and the gate would reject an exact solution
+    # (test_vcycle_filter::test_constant_k_array_accepted after the merge).
+    # Accept the stage then. The rounding level of b = z - A z is measured by
+    # ||(I + |c1||S| + |c2||S|^2)|z|||, not by ||z||: for a stiff stage |A||z|
+    # can exceed ||z|| by orders of magnitude. Factor 100 as _PRECISION_FLOOR
+    # in utils.verify_cg_convergence. Lena 15.10. (variant b): a deliberate
+    # relaxation of the gate -- TO BE DISCUSSED WITH SIMON AND KACPER, together
+    # with the normalisation of the stopping test (||z|| vs ||z - A z||).
+    abs_z = jnp.abs(tts)
+    b_round = jnp.finfo(tts.dtype).eps * jnp.linalg.norm(
+        apply_stage(jnp.abs(data), ii, jj, abs(c1), abs(c2), abs_z))
+    if float(jnp.linalg.norm(b)) <= _RHS_ROUNDOFF_FLOOR * float(b_round):
+        return out          # NaN fails this comparison and goes to the gate
+    d = 1.0 + c1 * s_diag + c2 * s_diag ** 2   # the Jacobi diagonal of stage_solve
+    M = None if precond == "none" else (lambda r: r / d)
+    x = out - tts
+    x_checked = verify(apply_A, b, x, tol, maxiter, M, context)
+    # verify returns x itself when it accepts it (and when the retry was not
+    # better), so the common case keeps `out` unchanged.
+    return out if x_checked is x else tts + x_checked
