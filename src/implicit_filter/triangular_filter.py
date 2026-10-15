@@ -39,6 +39,7 @@ from implicit_filter.utils.utils import (
 )
 from jax.scipy.sparse.linalg import cg
 from implicit_filter.filter import Filter
+from implicit_filter.utils._stage_solve import stage_solve
 
 
 class TriangularFilter(Filter):
@@ -206,25 +207,17 @@ class TriangularFilter(Filter):
         use_vcycle = self.get_preconditioner() == "vcycle"
 
 
+        # float64 whatever the input dtype (see the note at input_dtype; the
+        # float32 -> float64 upcast is exact). A single dtype also means that
+        # stage_solve compiles once, not once per input dtype.
         tts = jnp.array(ttu, dtype=jnp.float64)
         for (c1, c2) in stages:
-            # c1/c2 are bound as defaults so the closure captures this stage's
-            # coefficients rather than the loop variables' final values.
-            def apply_A(x, c1=c1, c2=c2):
-                Sx = jnp.zeros_like(x).at[ii].add(data * x[jj])
-                y = x + c1 * Sx
-                if c2 != 0.0:
-                    y = y + c2 * jnp.zeros_like(x).at[ii].add(data * Sx[jj])
-                return y
+            # Plain Python floats: they are static arguments of stage_solve
+            # (part of its cache key). filter_stages computes them with the
+            # same arithmetic on every call, so the values -- and the key --
+            # are identical from call to call.
+            c1, c2 = float(c1), float(c2)
 
-            # Approximate diagonal of this stage. diag(S**2) is approximated by
-            # diag(S)**2, as in the original implementation.
-            approx_diag_Smat = 1.0 + c1 * Smat1_diag + c2 * (Smat1_diag ** 2)
-
-            def precond(x, d=approx_diag_Smat):
-                return x / d
-
-            ttw = tts - apply_A(tts)  # Work with perturbations
             # A warm start only has a meaningful shape for a single-stage
             # solve; with several stages the caller's x0 refers to the final
             # field, not to this stage's intermediate solution.
@@ -241,6 +234,16 @@ class TriangularFilter(Filter):
                 from implicit_filter.utils._vcycle import (
                     solve_with_vcycle, validate_scalar_k)
 
+                # The V-cycle path still uses a per-call closure (step 2 of
+                # plan_jit_stage_solve_2026-10-09.md will compile it as well).
+                def apply_A(x, c1=c1, c2=c2):
+                    Sx = jnp.zeros_like(x).at[ii].add(data * x[jj])
+                    y = x + c1 * Sx
+                    if c2 != 0.0:
+                        y = y + c2 * jnp.zeros_like(x).at[ii].add(data * Sx[jj])
+                    return y
+
+                ttw = tts - apply_A(tts)  # Work with perturbations
                 sol = solve_with_vcycle(
                     ss=ss, ii=ii, jj=jj,
                     area=self._elem_area if is_elem else self._area,
@@ -249,17 +252,19 @@ class TriangularFilter(Filter):
                     apply_A=apply_A, b_pert=ttw, x0_pert=x0_pert,
                     tol=tol, maxiter=maxiter, options=self.preconditioner_options,
                     cache=self.vcycle_cache, tag="elem" if is_elem else "node")
+                tts = sol + tts  # add the perturbation back; input of the next stage
             else:
-                M = None if self.get_preconditioner() == "none" else precond
-                sol, code = cg(apply_A, ttw, x0=x0_pert, tol=tol,
-                               maxiter=maxiter, M=M)
-                if code is not None and code != 0:
-                    raise SolverNotConvergedError(
-                        "Solver has not converged without metric terms",
-                        [f"output code with code: {code}"],
-                    )
-
-            tts = sol + tts  # add the perturbation back; input of the next stage
+                # Compiled once per (system shape, c1, c2, preconditioner,
+                # tol, maxiter, x0_pert None or array) and reused for every k
+                # and every field; see
+                # utils/_stage_solve.py for why this replaces the inline
+                # closures. Like jax's cg it reports no convergence status
+                # (the former `code` check could never trigger: info is None).
+                tts = stage_solve(
+                    tts, data, ii, jj, Smat1_diag, x0_pert,
+                    c1=c1, c2=c2,
+                    precond="none" if self.get_preconditioner() == "none" else "jacobi",
+                    tol=tol, maxiter=maxiter)
 
         return np.array(tts, dtype=input_dtype)
 
