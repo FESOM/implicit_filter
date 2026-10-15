@@ -20,6 +20,8 @@ from implicit_filter.utils.utils import (
 import jax
 import jax.numpy as jnp
 from jax.scipy.sparse.linalg import cg
+from jax.tree_util import Partial
+from implicit_filter.utils._stage_solve import apply_stage, stage_solve
 
 
 def _offdiag_rel_asym(off_ii, off_jj, off_ss, weight, n2d):
@@ -417,23 +419,11 @@ class LatLonFilter(Filter):
 
         tts = jnp.array(data, dtype=jnp.float64)
         for (c1, c2) in stages:
-            # c1/c2 are bound as defaults so the closure captures this stage's
-            # coefficients rather than the loop variables' final values.
-            def apply_A(x, c1=c1, c2=c2):
-                Sx = jnp.zeros_like(x).at[self._ii].add(data_smat1 * x[self._jj])
-                y = x + c1 * Sx
-                if c2 != 0.0:
-                    y = y + c2 * jnp.zeros_like(x).at[self._ii].add(data_smat1 * Sx[self._jj])
-                return y
+            # Plain Python floats: static arguments of stage_solve (part of
+            # its cache key), identical from call to call (as in
+            # TriangularFilter._compute).
+            c1, c2 = float(c1), float(c2)
 
-            # Approximate diagonal of this stage. diag(S**2) is approximated by
-            # diag(S)**2, as in the original implementation.
-            approx_diag_Smat = 1.0 + c1 * Smat1_diag + c2 * (Smat1_diag ** 2)
-
-            def precond(x, d=approx_diag_Smat):
-                return x / d
-
-            ttw = tts - apply_A(tts)  # Work with perturbations
             # A warm start only has a meaningful shape for a single-stage
             # solve; with several stages the caller's x0 refers to the final
             # field, not to this stage's intermediate solution.
@@ -446,6 +436,12 @@ class LatLonFilter(Filter):
             if use_vcycle and c2 != 0.0:
                 from implicit_filter.utils._vcycle import (
                     solve_with_vcycle, validate_scalar_k)
+
+                # A Partial of the module-level apply_stage instead of a
+                # per-call closure: the compiled V-cycle solve is reused for
+                # every k, stage and field (as in TriangularFilter._compute).
+                apply_A = Partial(apply_stage, data_smat1, self._ii, self._jj, c1, c2)
+                ttw = tts - apply_A(tts)  # Work with perturbations
 
                 # The lat-lon stencil is assembled negative-semidefinite (the
                 # solve scales by -1/k^2), so the PSD-convention stencil is -S.
@@ -473,16 +469,19 @@ class LatLonFilter(Filter):
                     b_pert=ttw, x0_pert=x0_pert, tol=tol, maxiter=maxiter,
                     options=self.preconditioner_options,
                     cache=self.vcycle_cache, tag="latlon")
+                tts = sol + tts  # add the perturbation back; input of the next stage
             else:
-                M = None if self.get_preconditioner() == "none" else precond
-                sol, code = cg(apply_A, ttw, x0=x0_pert, tol=tol, maxiter=maxiter, M=M)
-                if code is not None and code != 0:
-                    raise SolverNotConvergedError(
-                        "Solver has not converged without metric terms",
-                        [f"output code with code: {code}"],
-                    )
-
-            tts = sol + tts  # add the perturbation back; input of the next stage
+                # Compiled once per (system shape, c1, c2, preconditioner,
+                # x0_pert None or array) and reused for every k, tol, maxiter
+                # and field; same arithmetic as the former closures (see
+                # utils/_stage_solve.py). Like jax's cg it reports no
+                # convergence status (the former `code` check could never
+                # trigger: info is None).
+                tts = stage_solve(
+                    tts, data_smat1, self._ii, self._jj, Smat1_diag, x0_pert,
+                    c1=c1, c2=c2,
+                    precond="none" if self.get_preconditioner() == "none" else "jacobi",
+                    tol=tol, maxiter=maxiter)
 
         return np.array(tts, dtype=input_dtype)
 
