@@ -39,7 +39,8 @@ from implicit_filter.utils.utils import (
 )
 from jax.scipy.sparse.linalg import cg
 from implicit_filter.filter import Filter
-from implicit_filter.utils._stage_solve import stage_solve
+from jax.tree_util import Partial
+from implicit_filter.utils._stage_solve import apply_stage, stage_solve
 
 
 class TriangularFilter(Filter):
@@ -234,14 +235,11 @@ class TriangularFilter(Filter):
                 from implicit_filter.utils._vcycle import (
                     solve_with_vcycle, validate_scalar_k)
 
-                # The V-cycle path still uses a per-call closure (step 2 of
-                # plan_jit_stage_solve_2026-10-09.md will compile it as well).
-                def apply_A(x, c1=c1, c2=c2):
-                    Sx = jnp.zeros_like(x).at[ii].add(data * x[jj])
-                    y = x + c1 * Sx
-                    if c2 != 0.0:
-                        y = y + c2 * jnp.zeros_like(x).at[ii].add(data * Sx[jj])
-                    return y
+                # A Partial of the module-level apply_stage instead of a
+                # per-call closure: the compiled V-cycle solve is then reused
+                # for every k, stage and field (data, c1, c2 are traced; see
+                # _vcycle._solve_hat).
+                apply_A = Partial(apply_stage, data, ii, jj, c1, c2)
 
                 ttw = tts - apply_A(tts)  # Work with perturbations
                 sol = solve_with_vcycle(

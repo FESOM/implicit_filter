@@ -25,8 +25,10 @@ from typing import Callable, Tuple
 import numpy as np
 import scipy.sparse as sp
 import scipy.linalg as sla
+import jax
 import jax.numpy as jnp
 import jax.scipy.linalg as jsl
+from jax.tree_util import Partial
 
 # Two-tier symmetry gate for A_hat = D*A. Below _SYM_RTOL_CLEAN the
 # asymmetry is float64 roundoff of the Galerkin products (silent). Between
@@ -120,6 +122,36 @@ class VcycleData:
     degree: int
     alpha: float
     n_cycles: int
+
+
+# VcycleData is a pytree so that it can be an *argument* of the compiled solve
+# (_solve_hat): the arrays (operator values and indices, inverse diagonals,
+# lam_max, coarse Cholesky factor) are traced and change with k without a new
+# compilation; the level sizes and the smoother settings are static, i.e. part
+# of the compilation cache key. The sparsity pattern of every level does not
+# depend on k (k only scales the values), so all k of one mesh and filter
+# order share one compiled solve.
+def _vcycle_flatten(d):
+    arrays = lambda coos: tuple(c[:3] for c in coos)   # (ss, ii, jj)
+    n_rows = lambda coos: tuple(c[3] for c in coos)
+    children = (arrays(d.A_coo), arrays(d.P_coo), arrays(d.R_coo),
+                d.inv_diags, d.lam_max, d.coarse_chol)
+    aux = (n_rows(d.A_coo), n_rows(d.P_coo), n_rows(d.R_coo),
+           d.coarse_lower, d.sizes, d.degree, d.alpha, d.n_cycles)
+    return children, aux
+
+
+def _vcycle_unflatten(aux, children):
+    A, P, R, inv_diags, lam_max, coarse_chol = children
+    rows_A, rows_P, rows_R, coarse_lower, sizes, degree, alpha, n_cycles = aux
+    coo = lambda arrays, rows: tuple((*a, r) for a, r in zip(arrays, rows))
+    return VcycleData(A_coo=coo(A, rows_A), P_coo=coo(P, rows_P), R_coo=coo(R, rows_R),
+                      inv_diags=inv_diags, lam_max=lam_max, coarse_chol=coarse_chol,
+                      coarse_lower=coarse_lower, sizes=sizes, degree=degree,
+                      alpha=alpha, n_cycles=n_cycles)
+
+
+jax.tree_util.register_pytree_node(VcycleData, _vcycle_flatten, _vcycle_unflatten)
 
 
 def filter_matrix(S, k, n):
@@ -408,31 +440,13 @@ def validate_scalar_k(kl):
     return float(uniq[0])
 
 
-def prepare_vcycle_preconditioner(*, ss, ii, jj, area, n_size, n, k,
-                                   options, cache, tag, stage=None) -> Callable:
-    """Build (or fetch from ``cache``) the V-cycle preconditioner for one
-    (mesh, stage, k) operator, without solving anything.
-
-    This is the data-independent half of :func:`solve_with_vcycle`: setup
-    depends only on the operator -- mesh, stage ``(c1, c2)``, and scalar
-    ``k`` -- never on the right-hand side being solved. Callers that need
-    to solve many right-hand sides through the *same* operator (e.g.
-    :func:`solve_with_vcycle_batch`'s ``jax.vmap`` over a time or depth
-    axis) call this once and reuse the returned preconditioner for every
-    one of them, instead of re-deriving it per solve.
-
-    ``ss/ii/jj`` must be the PSD-convention stencil ``S = D^{-1} K`` (pass
-    ``-ss`` for the lat-lon family). ``cache`` is the filter instance's
-    runtime dict; ``tag`` distinguishes the node/element/lat-lon systems
-    sharing one instance.
-
-    Returns
-    -------
-    Callable
-        ``M(r_hat) ~= A_hat^{-1} r_hat``: JAX-traceable, linear, SPD (see
-        :func:`make_vcycle_preconditioner`), safe to use directly inside
-        ``jax.vmap``/``jax.jit`` since building it already ran outside the
-        trace.
+def _prepare_vcycle_data(*, ss, ii, jj, area, n_size, n, k,
+                         options, cache, tag, stage=None) -> VcycleData:
+    """Build (or fetch from ``cache``) the :class:`VcycleData` of one
+    (mesh, stage, k) operator: the cache half of
+    :func:`prepare_vcycle_preconditioner`, which wraps the result as ``M``.
+    :func:`solve_with_vcycle` needs the data itself, to pass it into the
+    compiled solve as an argument instead of capturing ``M`` in a closure.
     """
     k = float(k)
     area_np = np.asarray(area, dtype=np.float64)
@@ -468,54 +482,126 @@ def prepare_vcycle_preconditioner(*, ss, ii, jj, area, n_size, n, k,
                       if q[0] == "data" and q[1] == tag and q[-1] != k]:
             cache.pop(stale)
 
-    return make_vcycle_preconditioner(cache[d_key])
+    return cache[d_key]
+
+
+def prepare_vcycle_preconditioner(*, ss, ii, jj, area, n_size, n, k,
+                                   options, cache, tag, stage=None) -> Callable:
+    """Build (or fetch from ``cache``) the V-cycle preconditioner for one
+    (mesh, stage, k) operator, without solving anything.
+
+    This is the data-independent half of :func:`solve_with_vcycle`: setup
+    depends only on the operator -- mesh, stage ``(c1, c2)``, and scalar
+    ``k`` -- never on the right-hand side being solved. Callers that need
+    to solve many right-hand sides through the *same* operator (e.g.
+    :func:`solve_with_vcycle_batch`'s ``jax.vmap`` over a time or depth
+    axis) call this once and reuse the returned preconditioner for every
+    one of them, instead of re-deriving it per solve.
+
+    ``ss/ii/jj`` must be the PSD-convention stencil ``S = D^{-1} K`` (pass
+    ``-ss`` for the lat-lon family). ``cache`` is the filter instance's
+    runtime dict; ``tag`` distinguishes the node/element/lat-lon systems
+    sharing one instance.
+
+    Returns
+    -------
+    Callable
+        ``M(r_hat) ~= A_hat^{-1} r_hat``: JAX-traceable, linear, SPD (see
+        :func:`make_vcycle_preconditioner`), safe to use directly inside
+        ``jax.vmap``/``jax.jit`` since building it already ran outside the
+        trace.
+    """
+    return make_vcycle_preconditioner(_prepare_vcycle_data(
+        ss=ss, ii=ii, jj=jj, area=area, n_size=n_size, n=n, k=k,
+        options=options, cache=cache, tag=tag, stage=stage))
+
+
+@jax.jit
+def _solve_hat(apply_A, area, data, b_pert, x0_pert, tol, maxiter):
+    """Compiled V-cycle PCG on ``(D A) x = D b_pert``; returns
+    ``(x, rel, iterations)`` with the true residual ``rel = ||b_pert - A x||
+    / ||b_pert||`` of the *original* system (0 for ``b_pert = 0``).
+
+    Why compiled: called eagerly with fresh closures (``apply_A``, ``M``),
+    jax's CG loop was recompiled on every call -- every k, stage and field
+    (cf. utils/_stage_solve.py). Here everything that changes between calls
+    is an argument: ``apply_A`` as a ``jax.tree_util.Partial`` (a pytree
+    whose leaves are traced), ``data`` as a pytree (see _vcycle_flatten),
+    ``tol``/``maxiter`` as traced scalars (the retry with tol/10 reuses the
+    compiled code). The closures ``M`` and ``apply_A_hat`` are created
+    inside and only traced when this function is compiled. A new
+    compilation happens only for a new mesh/hierarchy, for ``x0_pert`` None
+    vs. array, or for an ``apply_A`` that is not a Partial of a module-level
+    function.
+    """
+    M = make_vcycle_preconditioner(data)
+
+    def apply_A_hat(x):
+        return area * apply_A(x)
+
+    x, iters = pcg_kernel(apply_A_hat, area * b_pert, M, tol, maxiter, x0_pert)
+    b_norm = jnp.linalg.norm(b_pert)
+    res = jnp.linalg.norm(b_pert - apply_A(x))
+    # b_pert = 0 -> x = 0; the former code returned without a check there.
+    # Test `== 0`, not `> 0`: a NaN norm must give rel = NaN (fails the gate
+    # in solve_with_vcycle), not 0 (P2v 24369768 caught exactly that).
+    rel = jnp.where(b_norm == 0, 0.0, res / jnp.where(b_norm == 0, 1.0, b_norm))
+    return x, rel, iters
 
 
 def solve_with_vcycle(*, ss, ii, jj, area, n_size, n, k, apply_A, b_pert,
-                      x0_pert, tol, maxiter, options, cache, tag, stage=None):
+                      x0_pert, tol, maxiter, options, cache, tag, stage=None,
+                      return_info=False):
     """Solve ``A x = b_pert`` via CG on the symmetrized system with M = V-cycle.
 
     The CG runs on ``(D A) x = D b_pert`` (SPD), preconditioned by one
-    V-cycle per iteration. ``apply_A`` is the host's matrix-free operator
-    for the *original* system; the symmetrized operator is
-    ``area * apply_A(x)``. See :func:`prepare_vcycle_preconditioner` for
-    ``ss/ii/jj``/``cache``/``tag``.
+    V-cycle per iteration, compiled once and reused for every k, stage and
+    field (:func:`_solve_hat`). ``apply_A`` is the host's matrix-free
+    operator for the *original* system; the symmetrized operator is
+    ``area * apply_A(x)``. Pass it as ``jax.tree_util.Partial`` of a
+    module-level function (e.g. ``Partial(apply_stage, data, ii, jj, c1,
+    c2)``, utils/_stage_solve.py); any other callable still works but is
+    compiled anew on every call. See :func:`prepare_vcycle_preconditioner`
+    for ``ss/ii/jj``/``cache``/``tag``.
 
     Because CG stops on the D-weighted residual, the unweighted residual is
-    verified afterwards (with one bounded tighter-tolerance retry); jax's cg
-    reports no status, so this gate is the convergence check. This retry
-    needs a concrete residual norm, so it cannot run under ``jax.vmap``/
-    ``jax.jit``; see :func:`solve_with_vcycle_batch` for the batched
+    verified afterwards (with one bounded tighter-tolerance retry); this
+    gate is the convergence check and also rejects a NaN residual. It needs
+    a concrete residual norm, so it runs outside the compiled solve and not
+    under ``jax.vmap``; see :func:`solve_with_vcycle_batch` for the batched
     counterpart, which forgoes it.
-    """
-    from jax.scipy.sparse.linalg import cg
 
+    Returns ``x``, or with ``return_info=True`` ``(x, info)``, info = dict
+    with ``iters`` (CG iterations, both passes), ``rel`` (final true
+    relative residual) and ``retried`` (bool).
+    """
     from .utils import SolverNotConvergedError
 
     k = float(k)
-    M = prepare_vcycle_preconditioner(
+    data = _prepare_vcycle_data(
         ss=ss, ii=ii, jj=jj, area=area, n_size=n_size, n=n, k=k,
         options=options, cache=cache, tag=tag, stage=stage)
-
+    if not isinstance(apply_A, Partial):
+        apply_A = Partial(apply_A)  # a pytree for jit; recompiles per call
     area_j = jnp.asarray(np.asarray(area, dtype=np.float64))
-    apply_A_hat = lambda x: area_j * apply_A(x)
-    b_hat = area_j * b_pert
 
-    x, _ = cg(apply_A_hat, b_hat, x0=x0_pert, tol=tol, maxiter=maxiter, M=M)
-    b_norm = jnp.linalg.norm(b_pert)
-    if float(b_norm) == 0.0:
-        return x
-    rel = float(jnp.linalg.norm(b_pert - apply_A(x)) / b_norm)
-    if rel > tol:
-        x, _ = cg(apply_A_hat, b_hat, x0=x, tol=tol * 0.1, maxiter=maxiter, M=M)
-        rel = float(jnp.linalg.norm(b_pert - apply_A(x)) / b_norm)
-        if rel > tol:
+    x, rel, iters = _solve_hat(apply_A, area_j, data, b_pert, x0_pert, tol, maxiter)
+    rel, iters, retried = float(rel), int(iters), False
+    # `not rel <= tol` rather than `rel > tol`: a NaN residual fails the test
+    # (NaN compares False either way, so `rel > tol` let NaN solutions pass).
+    if not rel <= tol:
+        x, rel, iters2 = _solve_hat(apply_A, area_j, data, b_pert, x,
+                                    tol * 0.1, maxiter)
+        rel, iters, retried = float(rel), iters + int(iters2), True
+        if not rel <= tol:
             raise SolverNotConvergedError(
                 "V-cycle-preconditioned CG did not reach the requested "
                 f"tolerance (achieved {rel:.3e} > {tol:.3e})",
                 [f"tag={tag}", f"n={n}",
                  f"stage={stage}" if stage is not None else "stage=none",
                  f"k={k}"])
+    if return_info:
+        return x, {"iters": iters, "rel": rel, "retried": retried}
     return x
 
 

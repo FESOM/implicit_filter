@@ -83,3 +83,18 @@ def stage_solve(tts, data, ii, jj, s_diag, x0_pert, *, c1, c2, precond, tol, max
     b = tts - apply_A(tts)  # work with perturbations
     x, _ = cg(apply_A, b, x0=x0_pert, tol=tol, maxiter=maxiter, M=M)
     return tts + x
+
+
+def apply_stage(data, ii, jj, c1, c2, x):
+    """``(I + c1*S + c2*S**2) x`` with S given by the values ``data`` at (ii, jj).
+
+    The operator of a quadratic stage for the V-cycle path. Module-level on
+    purpose: ``jax.tree_util.Partial(apply_stage, data, ii, jj, c1, c2)`` is a
+    pytree whose function is always this same object and whose arguments are
+    traced, so the compiled V-cycle solve (``_vcycle._solve_hat``) is reused
+    for every k, stage and field. As c2 is traced, there is no ``c2 != 0``
+    branch (cf. stage_solve): the V-cycle only handles stages with c2 != 0.
+    Same operations in the same order as the former closure in _compute.
+    """
+    sx = jnp.zeros_like(x).at[ii].add(data * x[jj])
+    return x + c1 * sx + c2 * jnp.zeros_like(x).at[ii].add(data * sx[jj])
