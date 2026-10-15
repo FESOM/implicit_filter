@@ -176,6 +176,22 @@ class LatLonFilter(Filter):
                         <= _offdiag_rel_asym(off_ii, off_jj, off_ss, area2, n2d)
                 else area2)
 
+    # _e2d is the pre-rename name of _n2d (5e00a43: "e2d" -> "n2d", for
+    # consistency with TriangularFilter). On a lat-lon grid there is only one
+    # size, the number of grid points, so both names must mean the same number.
+    # The rename missed NemoFilter.prepare, which still sets self._e2d, and the
+    # tests (test_nemo_filter, test_solver_convergence) read filt._e2d; with
+    # _n2d never set, the inherited methods reshaped to (0,). This alias keeps
+    # one stored value (_n2d) under both names. Added 15.10. after merging
+    # origin/elements -- to be reported to Simon.
+    @property
+    def _e2d(self):
+        return self._n2d
+
+    @_e2d.setter
+    def _e2d(self, value):
+        self._n2d = value
+
     def __getattr__(self, name):
         # Consulted only when the attribute is genuinely absent.
         if name == '_vcycle_weight':
