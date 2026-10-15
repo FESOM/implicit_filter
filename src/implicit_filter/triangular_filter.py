@@ -255,7 +255,7 @@ class TriangularFilter(Filter):
                 tts = sol + tts  # add the perturbation back; input of the next stage
             else:
                 # Compiled once per (system shape, c1, c2, preconditioner,
-                # tol, maxiter, x0_pert None or array) and reused for every k
+                # x0_pert None or array) and reused for every k, tol, maxiter
                 # and every field; see
                 # utils/_stage_solve.py for why this replaces the inline
                 # closures. Like jax's cg it reports no convergence status

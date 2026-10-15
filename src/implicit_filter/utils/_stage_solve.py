@@ -25,7 +25,10 @@ import jax.numpy as jnp
 from jax.scipy.sparse.linalg import cg
 
 
-@partial(jax.jit, static_argnames=("c1", "c2", "precond", "tol", "maxiter"))
+# tol and maxiter are traced, not static: they only enter the CG stopping test,
+# so a static value would buy nothing at run time but force a new compilation
+# for every new value (e.g. a tolerance sweep).
+@partial(jax.jit, static_argnames=("c1", "c2", "precond"))
 def stage_solve(tts, data, ii, jj, s_diag, x0_pert, *, c1, c2, precond, tol, maxiter):
     """Solve one stage ``(I + c1*S + c2*S**2) y = tts`` in perturbation form.
 
@@ -51,7 +54,7 @@ def stage_solve(tts, data, ii, jj, s_diag, x0_pert, *, c1, c2, precond, tol, max
     precond : {'jacobi', 'none'}
         CG preconditioner (static).
     tol, maxiter : float, int
-        CG stopping parameters (static).
+        CG stopping parameters (traced: one compiled variant for all values).
 
     Returns
     -------
