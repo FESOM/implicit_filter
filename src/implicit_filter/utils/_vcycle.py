@@ -551,7 +551,7 @@ def _solve_hat(apply_A, area, data, b_pert, x0_pert, tol, maxiter):
 
 def solve_with_vcycle(*, ss, ii, jj, area, n_size, n, k, apply_A, b_pert,
                       x0_pert, tol, maxiter, options, cache, tag, stage=None,
-                      return_info=False):
+                      return_info=False, b_round=None):
     """Solve ``A x = b_pert`` via CG on the symmetrized system with M = V-cycle.
 
     The CG runs on ``(D A) x = D b_pert`` (SPD), preconditioned by one
@@ -565,17 +565,39 @@ def solve_with_vcycle(*, ss, ii, jj, area, n_size, n, k, apply_A, b_pert,
     for ``ss/ii/jj``/``cache``/``tag``.
 
     Because CG stops on the D-weighted residual, the unweighted residual is
-    verified afterwards (with one bounded tighter-tolerance retry); this
-    gate is the convergence check and also rejects a NaN residual. It needs
-    a concrete residual norm, so it runs outside the compiled solve and not
-    under ``jax.vmap``; see :func:`solve_with_vcycle_batch` for the batched
-    counterpart, which forgoes it.
+    verified afterwards. The gate follows ``utils.verify_cg_convergence``
+    (origin/elements; aligned 15.10.): a non-finite right-hand side raises at
+    once; the solution is accepted at ``max(tol, _PRECISION_FLOOR * eps)``;
+    otherwise one warm-started retry at ``tol/10``, keeping the better of the
+    two iterates; if that still misses, SolverNotConvergedError. A NaN
+    residual fails the gate. ``b_round`` (optional): rounding level of
+    ``b_pert`` (``_stage_solve.rhs_rounding_level``); a ``b_pert`` within
+    ``_RHS_ROUNDOFF_FLOOR * b_round`` is accepted without the relative test
+    (variant (b), Lena 15.10., to be discussed with Simon and Kacper). The
+    gate needs concrete residual norms, so it runs outside the compiled solve
+    and not under ``jax.vmap``; see :func:`solve_with_vcycle_batch` for the
+    batched counterpart, which forgoes it.
 
     Returns ``x``, or with ``return_info=True`` ``(x, info)``, info = dict
-    with ``iters`` (CG iterations, both passes), ``rel`` (final true
-    relative residual) and ``retried`` (bool).
+    with ``iters`` (CG iterations, both passes), ``rel`` (true relative
+    residual of the returned x) and ``retried`` (bool).
     """
-    from .utils import SolverNotConvergedError
+    import math
+
+    from ._stage_solve import _RHS_ROUNDOFF_FLOOR
+    from .utils import _PRECISION_FLOOR, SolverNotConvergedError
+
+    details = [f"tag={tag}", f"n={n}",
+               f"stage={stage}" if stage is not None else "stage=none", f"k={k}"]
+    b_norm = float(jnp.linalg.norm(b_pert))
+    if not math.isfinite(b_norm):
+        # As in verify_cg_convergence: NaN/inf in the data (or in k) gives a
+        # non-finite right-hand side; CG would only return garbage.
+        raise SolverNotConvergedError(
+            "V-cycle-preconditioned CG: the right-hand side is not finite, "
+            "which happens when the input data contains NaN or inf -- or when "
+            "the filter scale k does. Replace non-finite values (e.g. with 0) "
+            "before filtering.", details)
 
     k = float(k)
     data = _prepare_vcycle_data(
@@ -587,19 +609,24 @@ def solve_with_vcycle(*, ss, ii, jj, area, n_size, n, k, apply_A, b_pert,
 
     x, rel, iters = _solve_hat(apply_A, area_j, data, b_pert, x0_pert, tol, maxiter)
     rel, iters, retried = float(rel), int(iters), False
-    # `not rel <= tol` rather than `rel > tol`: a NaN residual fails the test
-    # (NaN compares False either way, so `rel > tol` let NaN solutions pass).
-    if not rel <= tol:
-        x, rel, iters2 = _solve_hat(apply_A, area_j, data, b_pert, x,
-                                    tol * 0.1, maxiter)
-        rel, iters, retried = float(rel), iters + int(iters2), True
-        if not rel <= tol:
+    accept = max(tol, _PRECISION_FLOOR * float(jnp.finfo(jnp.asarray(b_pert).dtype).eps))
+    roundoff_rhs = (b_round is not None
+                    and b_norm <= _RHS_ROUNDOFF_FLOOR * float(b_round))
+    # `not rel <= accept` rather than `rel > accept`: a NaN residual fails it.
+    if not (rel <= accept or roundoff_rhs):
+        first = rel
+        x2, rel2, iters2 = _solve_hat(apply_A, area_j, data, b_pert, x,
+                                      tol * 0.1, maxiter)
+        rel2, iters, retried = float(rel2), iters + int(iters2), True
+        # The retry is not guaranteed to improve on its start: keep the
+        # better iterate (as verify_cg_convergence does).
+        if rel2 < rel:
+            x, rel = x2, rel2
+        if not rel <= accept:
             raise SolverNotConvergedError(
                 "V-cycle-preconditioned CG did not reach the requested "
                 f"tolerance (achieved {rel:.3e} > {tol:.3e})",
-                [f"tag={tag}", f"n={n}",
-                 f"stage={stage}" if stage is not None else "stage=none",
-                 f"k={k}"])
+                [f"first attempt: {first:.3e}", *details])
     if return_info:
         return x, {"iters": iters, "rel": rel, "retried": retried}
     return x

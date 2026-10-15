@@ -22,7 +22,8 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.sparse.linalg import cg
 from jax.tree_util import Partial
-from implicit_filter.utils._stage_solve import apply_stage, stage_solve_checked
+from implicit_filter.utils._stage_solve import (
+    apply_stage, rhs_rounding_level, stage_solve_checked)
 
 
 def _offdiag_rel_asym(off_ii, off_jj, off_ss, weight, n2d):
@@ -485,7 +486,8 @@ class LatLonFilter(Filter):
                     k=validate_scalar_k(k_arg), apply_A=apply_A,
                     b_pert=ttw, x0_pert=x0_pert, tol=tol, maxiter=maxiter,
                     options=self.preconditioner_options,
-                    cache=self.vcycle_cache, tag="latlon")
+                    cache=self.vcycle_cache, tag="latlon",
+                    b_round=rhs_rounding_level(tts, data_smat1, self._ii, self._jj, c1, c2))
                 tts = sol + tts  # add the perturbation back; input of the next stage
             else:
                 # Compiled once per (system shape, c1, c2, preconditioner,

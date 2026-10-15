@@ -104,6 +104,19 @@ def apply_stage(data, ii, jj, c1, c2, x):
 _RHS_ROUNDOFF_FLOOR = 100.0   # multiples of eps * || |A| |z| ||, see stage_solve_checked
 
 
+def rhs_rounding_level(tts, data, ii, jj, c1, c2):
+    """Rounding level of the stage right-hand side ``b = z - A z`` (z = tts):
+    ``eps * ||(I + |c1||S| + |c2||S|^2)|z|||``, the size of the rounding error
+    of computing ``A z``. A ``b`` within ``_RHS_ROUNDOFF_FLOOR`` times this is
+    indistinguishable from rounding noise (e.g. a constant field), and its
+    relative residual means nothing; see stage_solve_checked (Jacobi/none) and
+    _vcycle.solve_with_vcycle (``b_round``). Variant (b), Lena 15.10. -- to be
+    discussed with Simon and Kacper.
+    """
+    return float(jnp.finfo(jnp.asarray(tts).dtype).eps * jnp.linalg.norm(
+        apply_stage(jnp.abs(data), ii, jj, abs(c1), abs(c2), jnp.abs(tts))))
+
+
 def stage_solve_checked(tts, data, ii, jj, s_diag, x0_pert, *, c1, c2, precond,
                         tol, maxiter, verify, context):
     """:func:`stage_solve` followed by the residual gate of the package.
@@ -137,10 +150,8 @@ def stage_solve_checked(tts, data, ii, jj, s_diag, x0_pert, *, c1, c2, precond,
     # in utils.verify_cg_convergence. Lena 15.10. (variant b): a deliberate
     # relaxation of the gate -- TO BE DISCUSSED WITH SIMON AND KACPER, together
     # with the normalisation of the stopping test (||z|| vs ||z - A z||).
-    abs_z = jnp.abs(tts)
-    b_round = jnp.finfo(tts.dtype).eps * jnp.linalg.norm(
-        apply_stage(jnp.abs(data), ii, jj, abs(c1), abs(c2), abs_z))
-    if float(jnp.linalg.norm(b)) <= _RHS_ROUNDOFF_FLOOR * float(b_round):
+    b_round = rhs_rounding_level(tts, data, ii, jj, c1, c2)
+    if float(jnp.linalg.norm(b)) <= _RHS_ROUNDOFF_FLOOR * b_round:
         return out          # NaN fails this comparison and goes to the gate
     d = 1.0 + c1 * s_diag + c2 * s_diag ** 2   # the Jacobi diagonal of stage_solve
     M = None if precond == "none" else (lambda r: r / d)
