@@ -275,6 +275,83 @@ class TriangularFilter(Filter):
 
         return np.array(tts, dtype=input_dtype)
 
+    def _compute_batch_loop(self, n, kl, ttu, gamma=2.0, x0=None, tol=1e-6,
+                            maxiter=150000, is_elem=None, on_fail="raise") -> np.ndarray:
+        """
+        Batch of fields through the single-field path, one field at a time.
+
+        Every field (lane) of ``ttu`` is solved by :meth:`_compute`, so each
+        result is bit for bit what ``compute`` returns for that field alone:
+        same residual gate per stage, same retry, same compiled solves (no
+        recompilation across lanes). Nothing runs in parallel across lanes;
+        this is the reference for a vmap-based batch and the low-memory way
+        to batch (plan step S3.1, Lena 16.10.).
+
+        Parameters
+        ----------
+        ttu : np.ndarray, shape (B, n_size)
+            Lanes, already flattened by :meth:`compute`.
+        x0 : np.ndarray, shape (B, n_size), optional
+            Warm start per lane (see :meth:`_compute`).
+        on_fail : {'raise', 'nan'}
+            What a lane that cannot be filtered does -- a lane with NaN/inf
+            in its data, or one whose solve misses the tolerance after the
+            retry. 'raise': SolverNotConvergedError naming the lane(s).
+            'nan': the lane is returned as NaN and one RuntimeWarning lists
+            all such lanes; the other lanes are unaffected.
+
+        Returns
+        -------
+        np.ndarray, shape (B, n_size)
+        """
+        ttu = np.asarray(ttu)
+        n_lanes = ttu.shape[0]
+
+        # Check the input of all lanes before solving any of them: a NaN
+        # found in lane 900 should not cost the solves of lanes 0-899.
+        # NaN in model output usually marks land or points below the bottom;
+        # such points belong in the filter's mask, and levels with different
+        # masks need different operators (one filter instance per level).
+        bad = np.flatnonzero(~np.isfinite(ttu).reshape(n_lanes, -1).all(axis=1))
+        if bad.size and on_fail == "raise":
+            raise SolverNotConvergedError(
+                f"{bad.size} of {n_lanes} batch lanes contain NaN or inf "
+                f"(lanes {bad[:10].tolist()}{' ...' if bad.size > 10 else ''}). "
+                "Replace non-finite values (e.g. with 0) before filtering and use "
+                "the mask to exclude those points. If they mark points below the "
+                "bottom, the lanes (depth levels) differ in their mask and cannot "
+                "share one operator: filter each level with its own filter "
+                "instance, prepared with that level's mask.",
+                [f"lanes={bad.tolist()}"])
+
+        nan_lane = np.full(ttu.shape[1:], np.nan, dtype=np.result_type(ttu.dtype, np.float32))
+        bad_set = set(bad.tolist())
+        results, failed = [], []
+        for t in range(n_lanes):
+            if t in bad_set:            # on_fail == 'nan' here
+                results.append(nan_lane)
+                failed.append(t)
+                continue
+            try:
+                results.append(self._compute(
+                    n, kl, ttu[t], gamma=gamma, x0=None if x0 is None else x0[t],
+                    tol=tol, maxiter=maxiter, is_elem=is_elem))
+            except SolverNotConvergedError as err:
+                if on_fail == "raise":
+                    raise SolverNotConvergedError(
+                        f"batch lane {t} of {n_lanes}: {err}",
+                        [f"lane={t}", *err.errors]) from err
+                results.append(nan_lane)
+                failed.append(t)
+
+        if failed:
+            warnings.warn(
+                f"{len(failed)} of {n_lanes} batch lanes could not be filtered and "
+                f"were set to NaN (on_fail='nan'): lanes {failed[:10]}"
+                f"{' ...' if len(failed) > 10 else ''}",
+                RuntimeWarning, stacklevel=3)
+        return np.stack(results)
+
     def _compute_batch(self, n, kl, ttu, gamma=2.0, x0=None, tol=1e-6, maxiter=150000,
                         is_elem=None) -> np.ndarray:
         """
@@ -498,7 +575,8 @@ class TriangularFilter(Filter):
 
     def compute(self, n: int, k: float | np.ndarray, data: np.ndarray,
                 x0: np.ndarray | None = None, on: str | None = None, *,
-                highpass: bool = True, gamma: float | None = None) -> np.ndarray:
+                highpass: bool = True, gamma: float | None = None,
+                on_fail: str = "raise") -> np.ndarray:
         """
         Apply filter to scalar field on triangular mesh.
 
@@ -509,17 +587,22 @@ class TriangularFilter(Filter):
         k : float | np.ndarray
             Filter wavelength in spatial units.
             Float can be passed to be applied for entire mesh or array with scales for each node.
-            Size of the array must match the size of the input data
+            Size of the array must match the size of one field, (n_size,); for
+            a batch the same k applies to every field.
         data : np.ndarray
             Scalar field values. Either a single field, shape (n_size,), or a
-            leading batch of fields (e.g. time steps or depth levels), shape
-            (T, n_size) — the batch case is dispatched to
-            :meth:`_compute_batch` via `jax.vmap` instead of looping
-            :meth:`compute` T times. Batching is not available together with
-            full metric filtering (`full=True` in :meth:`prepare`) on nodes,
-            which has no batched solver.
+            batch of fields with any number of leading axes, shape
+            (..., n_size) -- e.g. (time, n_size), (depth, n_size) or
+            (time, depth, n_size). A batch is filtered field by field
+            (:meth:`_compute_batch_loop`); each result equals that of
+            :meth:`compute` on the single field. All fields of a batch share
+            ONE operator, i.e. the mesh and mask given to :meth:`prepare`:
+            depth levels whose wet area differs (bathymetry) need one filter
+            instance per level, prepared with that level's mask. Batching is
+            not available together with full metric filtering (`full=True`
+            in :meth:`prepare`) on nodes.
         x0 : np.ndarray | None
-            Initial guess for the solver. Same batching convention as `data`.
+            Initial guess for the solver. Same shape as `data`.
         on : {'nodes', 'elements'}, optional
             Where the data lives. By default this is inferred from the
             trailing size of ``data``, which is ambiguous on a mesh with as
@@ -530,29 +613,40 @@ class TriangularFilter(Filter):
             gamma is given explicitly. Default True.
         gamma : float | None, optional
             Explicit gamma value. If None, derived from highpass. Default None.
+        on_fail : {'raise', 'nan'}, optional
+            Batches only: what a field that cannot be filtered (NaN/inf in its
+            data, or no convergence after the retry) does. 'raise' (default):
+            SolverNotConvergedError naming the field's flat index. 'nan': that
+            field is returned as NaN, with one RuntimeWarning listing all
+            such fields. A single field always raises.
 
         Returns
         -------
         np.ndarray
-            Filtered scalar field(s), same shape as `data` — (n_size,) or
-            (T, n_size).
+            Filtered scalar field(s), same shape as `data`.
 
         Raises
         ------
         ValueError
-            If filter order n < 1, if ``data`` isn't shaped (n_size,) or
-            (T, n_size), if ``on`` is unrecognised or disagrees with the
-            trailing size of ``data``, or if a batch is requested together
-            with full metric filtering (nodes or elements).
+            If filter order n < 1, if ``data`` is a scalar, if ``x0`` or
+            ``k`` do not match the shape of ``data`` or of one field, if
+            ``on_fail`` is unrecognised, if ``on`` is unrecognised or
+            disagrees with the trailing size of ``data``, or if a batch is
+            requested together with full metric filtering (nodes or elements).
+        SolverNotConvergedError
+            If a solve does not converge or the data is not finite (for a
+            batch only with ``on_fail='raise'``).
         """
         if n < 1:
             raise ValueError("Filter order must be positive")
+        if on_fail not in ("raise", "nan"):
+            raise ValueError(f"on_fail={on_fail!r} is not valid; expected 'raise' or 'nan'")
         g = get_gamma(highpass, gamma)
 
         data = np.asarray(data)
-        if data.ndim not in (1, 2):
-            raise ValueError(f"data must be shaped (n_size,) or (T, n_size), got {data.shape}")
-        batched = data.ndim == 2
+        if data.ndim == 0:
+            raise ValueError(f"data must be shaped (n_size,) or (..., n_size), got {data.shape}")
+        batched = data.ndim >= 2
 
         is_elem = self._resolve_target(data.shape[-1], on)
         if is_elem and self._full:
@@ -567,12 +661,24 @@ class TriangularFilter(Filter):
                 )
             return np.array(self._compute_full(n, k, data, gamma=g, x0=x0))
 
-        if batched:
-            warnings.warn(
-                "Batch filtering: dispatching to _compute_batch via jax.vmap",
-                stacklevel=2)
-        compute_fn = self._compute_batch if batched else self._compute
-        return np.array(compute_fn(n, k, data, gamma=g, x0=x0, is_elem=is_elem))
+        if not batched:
+            return np.array(self._compute(n, k, data, gamma=g, x0=x0, is_elem=is_elem))
+
+        # Batch: all leading axes become one lane axis, restored on return.
+        n_size = data.shape[-1]
+        if np.ndim(k) != 0 and np.shape(k) != (n_size,):
+            raise ValueError(
+                f"k must be a scalar or shaped ({n_size},) -- one value per point, "
+                f"shared by all fields of the batch -- got shape {np.shape(k)}")
+        x0_lanes = None
+        if x0 is not None:
+            x0 = np.asarray(x0)
+            if x0.shape != data.shape:
+                raise ValueError(f"x0 must have the shape of data {data.shape}, got {x0.shape}")
+            x0_lanes = x0.reshape(-1, n_size)
+        out = self._compute_batch_loop(n, k, data.reshape(-1, n_size), gamma=g,
+                                       x0=x0_lanes, is_elem=is_elem, on_fail=on_fail)
+        return out.reshape(data.shape)
 
     def prepare(
         self,
