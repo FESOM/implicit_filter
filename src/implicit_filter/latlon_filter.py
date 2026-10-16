@@ -398,6 +398,7 @@ class LatLonFilter(Filter):
         x0: np.ndarray | None = None,
         maxiter: int = 150_000,
         tol: float = 1e-6,
+        info: list | None = None,
     ) -> np.ndarray:
         """
         Solve the implicit filter system, stage by stage.
@@ -414,6 +415,10 @@ class LatLonFilter(Filter):
         matches :meth:`TriangularFilter._compute`'s constraint, taken on for
         the same reason: it's the staged factorisation that keeps CG's
         condition number bounded at higher order).
+
+        ``info`` (optional list, S3.3b): each stage appends one record
+        (:func:`implicit_filter.utils._stage_solve.stage_record` keys); the
+        result is the same with or without it.
         """
         # jax_enable_x64 is on, so Smat1_diag below (built from a bare
         # jnp.zeros, no dtype) is float64 regardless of data's dtype; solving
@@ -487,7 +492,11 @@ class LatLonFilter(Filter):
                     b_pert=ttw, x0_pert=x0_pert, tol=tol, maxiter=maxiter,
                     options=self.preconditioner_options,
                     cache=self.vcycle_cache, tag="latlon",
-                    b_round=rhs_rounding_level(tts, data_smat1, self._ii, self._jj, c1, c2))
+                    b_round=rhs_rounding_level(tts, data_smat1, self._ii, self._jj, c1, c2),
+                    return_info=info is not None)
+                if info is not None:
+                    sol, stage_info = sol
+                    info.append(stage_info)
                 tts = sol + tts  # add the perturbation back; input of the next stage
             else:
                 # Compiled once per (system shape, c1, c2, preconditioner,
@@ -504,115 +513,118 @@ class LatLonFilter(Filter):
                     c1=c1, c2=c2,
                     precond="none" if self.get_preconditioner() == "none" else "jacobi",
                     tol=tol, maxiter=maxiter, verify=verify_cg_convergence,
-                    context="Solver has not converged without metric terms")
+                    context="Solver has not converged without metric terms",
+                    info=info)
 
         return np.array(tts, dtype=input_dtype)
 
-    def _compute_batch(
-        self,
-        n: int,
-        k: float | np.ndarray,
-        data: np.ndarray,
-        gamma: float = 2.0,
-        x0: np.ndarray | None = None,
-        maxiter: int = 150_000,
-        tol: float = 1e-6,
-    ) -> np.ndarray:
+    def _compute_batch_loop(self, n, k, ttu, gamma=2.0, x0=None, maxiter=150_000,
+                            tol=1e-6, on_fail="raise", return_info=False):
         """
-        Batched counterpart to :meth:`_compute`: solves the same per-stage
-        system for a whole leading batch of right-hand sides (e.g. time
-        steps or depth levels) at once via ``jax.vmap`` over the matrix-free
-        stencil, instead of looping :meth:`compute`/:meth:`compute_velocity`
-        one field at a time.
-
-        Parameters
-        ----------
-        data : np.ndarray, shape (T, n2d)
-            Batch of right-hand sides.
-        x0 : np.ndarray, shape (T, n2d), optional
-            Batch of warm-start fields; see :meth:`_compute`'s caveat that a
-            warm start is only used for a single-stage solve (n = 1 or 2).
-
-        With the V-cycle preconditioner selected (:meth:`set_preconditioner`),
-        each stage's setup (mesh + stage + k, independent of the batch) is
-        built once via
-        :func:`implicit_filter.utils._vcycle.prepare_vcycle_preconditioner`
-        and then applied to the whole batch via
-        :func:`implicit_filter.utils._vcycle.solve_with_vcycle_batch`; unlike
-        the single-field V-cycle path, this forgoes the automatic
-        retry-at-tighter-tolerance on non-convergence (it needs a concrete
-        residual norm, which isn't available under ``jax.vmap``).
+        batch_mode='loop': lanes ``ttu`` (B, n2d) one by one through
+        :meth:`_compute`, each result bit for bit that of a single-field call.
+        The batch logic (input check, on_fail, info) is
+        :meth:`Filter._batch_loop`, shared with TriangularFilter (S3.3b).
         """
-        # See _compute's note: Smat1_diag is float64 regardless of data's
-        # dtype (jax_enable_x64 is on), so the solve runs in float64
-        # throughout to avoid a carry dtype mismatch under jax.vmap; the
-        # result is cast back to the caller's dtype on return.
-        input_dtype = np.asarray(data).dtype
+        def solve_lane(field, x0_lane, info):
+            return self._compute(n, k, field, gamma=gamma, x0=x0_lane, maxiter=maxiter,
+                                 tol=tol, info=info)
+        return self._batch_loop(solve_lane, len(filter_stages(n, gamma)), np.asarray(ttu),
+                                x0, on_fail, return_info)
 
+    def _compute_batch(self, n, k, ttu, gamma=2.0, x0=None, maxiter=150_000, tol=1e-6,
+                       on_fail="raise", return_info=False, chunk_size=None):
+        """
+        batch_mode='vmap': lanes ``ttu`` (B, n2d) solved together, chunk by
+        chunk, by :meth:`_compute_vmap_chunk` (S3.3b, 16.10.; replaces
+        Simon's vmap version, which had no residual gate and recompiled its
+        CG loop on every call). The batch logic (chunks, on_fail, info) is
+        :meth:`Filter._batch_vmap`, shared with TriangularFilter.
+        """
+        def solve_chunk(ttu_c, x0_c, skip):
+            return self._compute_vmap_chunk(n, k, ttu_c, gamma=gamma, x0=x0_c,
+                                            maxiter=maxiter, tol=tol, skip=skip)
+        return self._batch_vmap(solve_chunk, len(filter_stages(n, gamma)), np.asarray(ttu),
+                                x0, on_fail, return_info, chunk_size)
+
+    def _compute_vmap_chunk(self, n, k, ttu, gamma, x0, maxiter, tol, skip):
+        """One chunk of :meth:`_compute_batch`: the stage loop of
+        :meth:`_compute` with every stage solved for all lanes at once
+        (as TriangularFilter._compute_vmap_chunk, with the lat-lon operator:
+        values ``ss * (-1/k^2)``, V-cycle on the PSD stencil ``-ss`` with
+        ``_vcycle_weight``, see the notes in :meth:`_compute`).
+
+        ``skip`` (bool per lane): lanes already known to fail (non-finite
+        input). They, and lanes that fail in a stage, ride along as zero
+        fields (b = 0 is accepted at once) and come back as NaN.
+        Returns ``(out, records, errors)`` as Filter._batch_vmap expects.
+        """
+        from implicit_filter.utils._stage_solve import (
+            stage_rhs_batch, stage_solve_batch_checked)
+        from implicit_filter.utils._vcycle import (
+            solve_with_vcycle_batch_checked, validate_scalar_k)
+
+        # float64 inside, cast back on return, as in _compute.
+        input_dtype = ttu.dtype
         k_arg = k  # pre-broadcast value; the V-cycle path needs a scalar k
         if isinstance(k, (float, int, np.number)):
             k = np.ones(self._n2d) * k
-
         scaling_vector = -1.0 / np.square(k)
         data_smat1 = self._ss * scaling_vector[self._jj]
-
         diag_mask = self._ii == self._jj
         Smat1_diag = jnp.zeros(self._n2d).at[self._ii[diag_mask]].add(data_smat1[diag_mask])
 
         stages = filter_stages(n, gamma)
         use_vcycle = self.get_preconditioner() == "vcycle"
+        failed = skip.copy()
+        records = [None if f else [] for f in failed]
+        errors = {}
 
-        tts = jnp.array(data, dtype=jnp.float64)
-        x0_j = None if x0 is None else jnp.array(x0, dtype=jnp.float64)
-
+        tts = jnp.array(np.where(failed[:, None], 0.0, ttu), dtype=jnp.float64)
         for (c1, c2) in stages:
-            def apply_A(x, c1=c1, c2=c2):
-                Sx = jnp.zeros_like(x).at[self._ii].add(data_smat1 * x[self._jj])
-                y = x + c1 * Sx
-                if c2 != 0.0:
-                    y = y + c2 * jnp.zeros_like(x).at[self._ii].add(data_smat1 * Sx[self._jj])
-                return y
-
-            approx_diag_Smat = 1.0 + c1 * Smat1_diag + c2 * (Smat1_diag ** 2)
-
-            def precond(x, d=approx_diag_Smat):
-                return x / d
-
-            ttw = tts - jax.vmap(apply_A)(tts)
-            x0_pert = (None if (x0_j is None or len(stages) > 1)
-                       else (x0_j - tts))
-
+            c1, c2 = float(c1), float(c2)   # static in stage_solve_batch, as in _compute
+            # Warm start only for a single-stage solve, as in _compute.
+            x0_pert = (None if (x0 is None or len(stages) > 1)
+                       else (jnp.array(x0, dtype=jnp.float64) - tts))
             if use_vcycle and c2 != 0.0:
-                from implicit_filter.utils._vcycle import (
-                    solve_with_vcycle_batch, validate_scalar_k)
-
-                # See _compute's note: the lat-lon stencil is assembled
-                # negative-semidefinite, so the PSD-convention stencil is -S,
-                # and the symmetrizing weight is self._vcycle_weight (area or
-                # area^2, whichever this grid needs -- see prepare()).
-                sol = solve_with_vcycle_batch(
+                apply_A = Partial(apply_stage, data_smat1, self._ii, self._jj, c1, c2)
+                ttw, b_norm, b_round = stage_rhs_batch(tts, data_smat1, self._ii, self._jj,
+                                                       c1, c2)
+                sol, recs, errs = solve_with_vcycle_batch_checked(
                     ss=-np.asarray(self._ss), ii=self._ii, jj=self._jj,
-                    area=self._vcycle_weight,
-                    n_size=int(self._n2d), n=n, stage=(c1, c2),
-                    k=validate_scalar_k(k_arg),
-                    apply_A=apply_A, b_pert_batch=ttw, x0_pert_batch=x0_pert,
-                    tol=tol, maxiter=maxiter, options=self.preconditioner_options,
+                    area=self._vcycle_weight, n_size=int(self._n2d), n=n, stage=(c1, c2),
+                    k=validate_scalar_k(k_arg), apply_A=apply_A, b_pert_b=ttw,
+                    x0_pert_b=x0_pert, b_norm_b=b_norm, b_round_b=b_round, tol=tol,
+                    maxiter=maxiter, options=self.preconditioner_options,
                     cache=self.vcycle_cache, tag="latlon")
+                tts = sol + tts
             else:
-                M = None if self.get_preconditioner() == "none" else precond
-                solve_one = lambda b, x0b: cg(apply_A, b, x0=x0b, tol=tol,
-                                               maxiter=maxiter, M=M)[0]
-                if x0_pert is None:
-                    sol = jax.vmap(lambda b: solve_one(b, None))(ttw)
+                tts, recs, errs = stage_solve_batch_checked(
+                    tts, data_smat1, self._ii, self._jj, Smat1_diag, x0_pert, c1=c1, c2=c2,
+                    precond="none" if self.get_preconditioner() == "none" else "jacobi",
+                    tol=tol, maxiter=maxiter, verify=verify_cg_convergence,
+                    context="Solver has not converged without metric terms")
+            for t in range(len(failed)):
+                if failed[t]:
+                    continue
+                if t in errs:
+                    failed[t], errors[t], records[t] = True, errs[t], None
                 else:
-                    sol = jax.vmap(solve_one)(ttw, x0_pert)
+                    records[t].append(recs[t])
+            if failed.any():
+                # A failed lane must not feed garbage into the next stage.
+                tts = tts.at[np.flatnonzero(failed)].set(0.0)
 
-            tts = sol + tts
-
-        return np.array(tts, dtype=input_dtype)
+        out = np.array(tts, dtype=input_dtype)
+        if failed.any():
+            out = out.astype(np.result_type(input_dtype, np.float32))
+            out[failed] = np.nan
+        return out, records, errors
 
     def compute(self, n: int, k: float | np.ndarray, data: np.ndarray, x0: np.ndarray | None = None, *,
-                highpass: bool = True, gamma: float | None = None) -> np.ndarray:
+                highpass: bool = True, gamma: float | None = None, on_fail: str = "raise",
+                return_info: bool = False, batch_mode: str = "loop",
+                chunk_size: int | None = None):
         """
         Apply filter to scalar field(s) on lat-lon grid.
 
@@ -621,58 +633,89 @@ class LatLonFilter(Filter):
         n : int
             Filter order (must be positive).
         k : float | np.ndarray
-            Filter wavelength in spatial units.
-            Float can be passed to be applied for entire mesh or array with scales for each node.
-            Size of the array must match the size of a single field (n2d = nx*ny), not the
-            batch dimension.
+            Filter wavelength in spatial units. A float applies to the whole
+            grid; an array gives one value per grid point, shaped (nx, ny) or
+            flat (n2d,) = (nx*ny,), and is shared by all fields of a batch.
         data : np.ndarray
-            Scalar field values on grid. Either a single field, shape (nx, ny), or a leading
-            batch of fields (e.g. time steps or depth levels), shape (T, nx, ny) — the batch
-            case is dispatched to :meth:`_compute_batch` via `jax.vmap` instead of looping
-            :meth:`_compute` T times.
+            Scalar field values on the grid: a single field, shape (nx, ny),
+            or a batch with any number of leading axes, shape (..., nx, ny)
+            -- e.g. (time, nx, ny) or (time, depth, nx, ny). How a batch is
+            solved is set by ``batch_mode``. All fields of a batch share ONE
+            operator, i.e. the grid and mask given to :meth:`prepare`: depth
+            levels whose wet area differs (bathymetry) need one filter
+            instance per level, prepared with that level's mask.
         x0 : np.ndarray | None
-            Initial guess for the solver. Same batching convention as `data`.
+            Initial guess for the solver. Same shape as `data`.
         highpass : bool, optional
             Whether to use high-pass filtering. Sets gamma (2.0 vs 0.5) unless
             gamma is given explicitly. Default True.
         gamma : float | None, optional
             Explicit gamma value. If None, derived from highpass. Default None.
+        on_fail, batch_mode, chunk_size, return_info
+            As in :meth:`TriangularFilter.compute`: what a field that cannot
+            be filtered does in a batch ('raise' or 'nan'); 'loop' (default,
+            each result bit for bit that of the single field) or 'vmap'
+            (all fields of a chunk at once); at most ``chunk_size`` fields
+            per vmap chunk; also return solver diagnostics ``(field, info)``
+            with arrays of shape lead + (S,) and ``failed`` of shape lead.
 
         Returns
         -------
         np.ndarray
-            Filtered scalar field(s), same shape as `data` — (nx, ny) or (T, nx, ny).
+            Filtered scalar field(s), same shape as `data`; with
+            ``return_info`` as ``(field, info)``.
 
         Raises
         ------
         ValueError
-            If filter order n < 1, or `data` isn't shaped (nx, ny) or (T, nx, ny).
+            If filter order n < 1, if `data` isn't shaped (nx, ny) or
+            (..., nx, ny), if ``k`` or ``x0`` do not fit, or if ``on_fail``,
+            ``batch_mode`` or ``chunk_size`` are invalid.
+        SolverNotConvergedError
+            If a solve does not converge or the data is not finite (for a
+            batch only with ``on_fail='raise'``).
         """
         if n < 1:
             raise ValueError("Filter order must be positive")
+        self._check_batch_args(on_fail, batch_mode, chunk_size)
         g = get_gamma(highpass, gamma)
 
         data = np.asarray(data)
         grid_shape = (self._nx, self._ny)
+        if data.ndim < 2 or data.shape[-2:] != grid_shape:
+            raise ValueError(
+                f"data must be shaped {grid_shape} or (..., *{grid_shape}), got {data.shape}")
+        # k per point: _compute indexes it with flat stencil indices, so a
+        # (nx, ny) array (which used to fail there) is flattened here.
+        if np.ndim(k) != 0:
+            if np.shape(k) not in (grid_shape, (self._n2d,)):
+                raise ValueError(
+                    f"k must be a scalar or shaped {grid_shape} or ({self._n2d},) -- one "
+                    f"value per grid point, shared by all fields -- got shape {np.shape(k)}")
+            k = np.reshape(k, self._n2d)
+
         if data.shape == grid_shape:
             x0_flat = np.reshape(x0, self._n2d) if x0 is not None else None
-            return np.reshape(
-                self._compute(n, k, np.reshape(data, self._n2d), gamma=g, x0=x0_flat), grid_shape
-            )
-        elif data.ndim == 3 and data.shape[1:] == grid_shape:
-            warnings.warn(
-                "Batch filtering: dispatching to _compute_batch via jax.vmap",
-                stacklevel=2)
-            batch = data.shape[0]
-            x0_flat = np.reshape(x0, (batch, self._n2d)) if x0 is not None else None
-            return np.reshape(
-                self._compute_batch(n, k, np.reshape(data, (batch, self._n2d)), gamma=g, x0=x0_flat),
-                (batch, *grid_shape),
-            )
+            field = np.reshape(data, self._n2d)
+            if not return_info:
+                return np.reshape(self._compute(n, k, field, gamma=g, x0=x0_flat), grid_shape)
+            records = []
+            out = np.reshape(self._compute(n, k, field, gamma=g, x0=x0_flat, info=records),
+                             grid_shape)
+            return out, self._single_info(records, len(filter_stages(n, g)))
+
+        # Batch: all leading axes become one lane axis, restored on return
+        # (Filter._filter_lanes, shared with TriangularFilter).
+        if batch_mode == "loop":
+            def solve(lanes, x0_lanes):
+                return self._compute_batch_loop(n, k, lanes, gamma=g, x0=x0_lanes,
+                                                on_fail=on_fail, return_info=return_info)
         else:
-            raise ValueError(
-                f"data must be shaped {grid_shape} or (T, *{grid_shape}), got {data.shape}"
-            )
+            def solve(lanes, x0_lanes):
+                return self._compute_batch(n, k, lanes, gamma=g, x0=x0_lanes,
+                                           on_fail=on_fail, return_info=return_info,
+                                           chunk_size=chunk_size)
+        return self._filter_lanes(data, x0, grid_shape, solve, return_info)
 
     def compute_velocity(
         self, n: int, k: float | np.ndarray, ux: np.ndarray, vy: np.ndarray, ux0: np.ndarray | None = None,
