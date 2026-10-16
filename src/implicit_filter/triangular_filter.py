@@ -989,7 +989,11 @@ class TriangularFilter(Filter):
         gamma: float | None = None,
         demean: bool = False,
         vcycle_above: float | None = None,
-    ) -> np.ndarray:
+        batch_mode: str = "loop",
+        chunk_size: int | None = None,
+        on_fail: str = "raise",
+        return_info: bool = False,
+    ):
         """
         Compute scalar spectra for several snapshots, wavenumber-outer.
 
@@ -1007,7 +1011,8 @@ class TriangularFilter(Filter):
         k : Iterable | np.ndarray
             Target wavelengths for spectral analysis.
         data : np.ndarray
-            Scalar field, shape ``(nt, N)`` — one row per snapshot.
+            Scalar field, shape ``(..., N)`` -- one row per snapshot, any
+            number of leading axes (e.g. ``(nt, N)`` or ``(nt, nz, N)``).
         mask : np.ndarray, optional
             Boolean mask of length ``N``, True excludes a point. The same
             mask is applied to every snapshot.
@@ -1024,19 +1029,29 @@ class TriangularFilter(Filter):
             below L = 1000 (n=4, L=3500: 2.7 s against 66 s for Jacobi) and
             loses at small scales, so a threshold around 1000 is a reasonable
             starting point. Pass ``k`` sorted so the switch happens once.
+        batch_mode, chunk_size, on_fail, return_info
+            Passed to :meth:`compute`, which filters all snapshots of one
+            wavenumber in one call (S4a, 16.10.): 'loop' (default) gives
+            spectra bit for bit as before, 'vmap' solves the snapshots
+            together. With on_fail='nan' a snapshot that cannot be filtered
+            at a wavenumber gets NaN there. return_info adds ``info`` with
+            arrays of shape lead + (len(k), n_stages) and ``failed`` of shape
+            lead + (len(k),).
 
         Returns
         -------
         np.ndarray
-            Shape ``(nt, len(k) + 1)``. Column 0 is the total variance of
+            Shape ``(..., len(k) + 1)``. Column 0 is the total variance of
             each snapshot, columns 1.. the variance at each wavelength.
+            With ``return_info``: ``(spectra, info)``.
         """
         data = np.asarray(data)
-        if data.ndim != 2:
+        if data.ndim < 2:
             raise ValueError(
-                f"data must be 2-D (nt, N); got shape {data.shape}. "
+                f"data must be at least 2-D (..., N); got shape {data.shape}. "
                 "Use compute_spectra_scalar for a single snapshot.")
-        nt, N = data.shape
+        self._check_batch_args(on_fail, batch_mode, chunk_size)
+        lead, N = data.shape[:-1], data.shape[-1]
         nr = len(k)
 
         if mask is None:
@@ -1054,7 +1069,9 @@ class TriangularFilter(Filter):
         selected_area = area_arr[not_mask]
         area_sum = np.sum(selected_area)
 
-        work = data.astype(np.float64, copy=True)
+        # All leading axes as one snapshot axis; restored on return.
+        work = data.astype(np.float64, copy=True).reshape(-1, N)
+        nt = work.shape[0]
         if demean:
             for t in range(nt):
                 m = np.sum(selected_area * work[t][not_mask]) / area_sum
@@ -1065,6 +1082,7 @@ class TriangularFilter(Filter):
             spectra[t, 0] = np.sum(
                 selected_area * (np.square(work[t]))[not_mask]) / area_sum
 
+        infos = []
         pc_entry = self.get_preconditioner()
         try:
             for i in range(nr):
@@ -1073,9 +1091,17 @@ class TriangularFilter(Filter):
                     want = "vcycle" if scale > vcycle_above else "jacobi"
                     if self.get_preconditioner() != want:
                         self.set_preconditioner(want)
+                # One compute() call for all snapshots of this wavenumber
+                # (S4a); the sums stay per snapshot, in the former order.
+                res = self.compute(n, k[i], work, on=placement, highpass=highpass,
+                                   gamma=gamma, batch_mode=batch_mode,
+                                   chunk_size=chunk_size, on_fail=on_fail,
+                                   return_info=return_info)
+                filtered = res[0] if return_info else res
+                if return_info:
+                    infos.append(res[1])
                 for t in range(nt):
-                    ttu = self.compute(n, k[i], work[t], on=placement,
-                                       highpass=highpass, gamma=gamma)
+                    ttu = filtered[t]
                     if highpass:
                         ttu -= work[t]
                     ttu[mask] = 0.0
@@ -1085,7 +1111,7 @@ class TriangularFilter(Filter):
             if self.get_preconditioner() != pc_entry:
                 self.set_preconditioner(pc_entry)
 
-        return spectra
+        return self._spectra_many_result(spectra, infos, lead, nr, return_info)
 
     def compute_spectra_velocity(
         self,
@@ -1199,7 +1225,11 @@ class TriangularFilter(Filter):
         gamma: float | None = None,
         demean: bool = False,
         vcycle_above: float | None = None,
-    ) -> np.ndarray:
+        batch_mode: str = "loop",
+        chunk_size: int | None = None,
+        on_fail: str = "raise",
+        return_info: bool = False,
+    ):
         """
         Compute velocity spectra for several snapshots, wavenumber-outer.
 
@@ -1209,21 +1239,32 @@ class TriangularFilter(Filter):
         Parameters
         ----------
         ux, vy : np.ndarray
-            Velocity components, shape ``(nt, N)`` each.
+            Velocity components, shape ``(..., N)`` each (any number of
+            leading axes, as in :meth:`compute_spectra_scalar_many`).
+        batch_mode, chunk_size, on_fail, return_info
+            As in :meth:`compute_spectra_scalar_many`. Without full metric
+            filtering, u and v are two fields of the same batch (same
+            operator), filtered in one :meth:`compute` call per wavenumber
+            (S4a, 16.10.); 'loop' gives spectra bit for bit as before. With
+            ``full=True`` (coupled u-v system, no batched solver) the former
+            per-snapshot :meth:`compute_velocity` loop is used and these
+            options must keep their defaults. ``info`` arrays have the
+            leading shape lead + (len(k), 2) (u, v) before the stage axis.
 
         Returns
         -------
         np.ndarray
-            Shape ``(nt, len(k) + 1)``; column 0 is the total kinetic energy
-            of each snapshot.
+            Shape ``(..., len(k) + 1)``; column 0 is the total kinetic energy
+            of each snapshot. With ``return_info``: ``(spectra, info)``.
         """
         ux = np.asarray(ux)
         vy = np.asarray(vy)
-        if ux.ndim != 2 or ux.shape != vy.shape:
+        if ux.ndim < 2 or ux.shape != vy.shape:
             raise ValueError(
-                "ux and vy must both be 2-D (nt, N) and of equal shape; got "
+                "ux and vy must both be at least 2-D (..., N) and of equal shape; got "
                 f"{ux.shape} and {vy.shape}")
-        nt, N = ux.shape
+        self._check_batch_args(on_fail, batch_mode, chunk_size)
+        lead, N = ux.shape[:-1], ux.shape[-1]
         nr = len(k)
 
         if mask is None:
@@ -1240,8 +1281,18 @@ class TriangularFilter(Filter):
         selected_area = area_arr[not_mask]
         area_sum = np.sum(selected_area)
 
-        uw = ux.astype(np.float64, copy=True)
-        vw = vy.astype(np.float64, copy=True)
+        # All leading axes as one snapshot axis; restored on return.
+        uw = ux.astype(np.float64, copy=True).reshape(-1, N)
+        vw = vy.astype(np.float64, copy=True).reshape(-1, N)
+        nt = uw.shape[0]
+        # Full metric filtering couples u and v (one system of size 2 n2d)
+        # and has no batched solver: keep the per-snapshot loop there.
+        use_full = bool(self._full) and not is_elem
+        if use_full and (batch_mode != "loop" or chunk_size is not None
+                         or on_fail != "raise" or return_info):
+            raise ValueError(
+                "batch_mode, chunk_size, on_fail and return_info are not "
+                "available with full metric filtering (full=True in prepare()).")
         if demean:
             for t in range(nt):
                 mu = np.sum(selected_area * uw[t][not_mask]) / area_sum
@@ -1255,6 +1306,7 @@ class TriangularFilter(Filter):
                 selected_area * (np.square(uw[t]) + np.square(vw[t]))[not_mask]
             ) / area_sum
 
+        infos = []
         pc_entry = self.get_preconditioner()
         try:
             for i in range(nr):
@@ -1263,10 +1315,23 @@ class TriangularFilter(Filter):
                     want = "vcycle" if scale > vcycle_above else "jacobi"
                     if self.get_preconditioner() != want:
                         self.set_preconditioner(want)
+                if not use_full:
+                    # u and v of all snapshots in one compute() call (S4a):
+                    # lanes (nt, 2, N), filtered with the same operator.
+                    res = self.compute(n, k[i], np.stack([uw, vw], axis=1),
+                                       on=placement, highpass=highpass, gamma=gamma,
+                                       batch_mode=batch_mode, chunk_size=chunk_size,
+                                       on_fail=on_fail, return_info=return_info)
+                    filtered = res[0] if return_info else res
+                    if return_info:
+                        infos.append(res[1])
                 for t in range(nt):
-                    ttu, ttv = self.compute_velocity(
-                        n, k[i], uw[t], vw[t], on=placement,
-                        highpass=highpass, gamma=gamma)
+                    if use_full:
+                        ttu, ttv = self.compute_velocity(
+                            n, k[i], uw[t], vw[t], on=placement,
+                            highpass=highpass, gamma=gamma)
+                    else:
+                        ttu, ttv = filtered[t, 0], filtered[t, 1]
                     if highpass:
                         ttu -= uw[t]
                         ttv -= vw[t]
@@ -1280,7 +1345,8 @@ class TriangularFilter(Filter):
             if self.get_preconditioner() != pc_entry:
                 self.set_preconditioner(pc_entry)
 
-        return spectra
+        return self._spectra_many_result(spectra, infos, lead, nr, return_info)
+
 
     def compute_spectra_cross_velocity(
         self,

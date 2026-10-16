@@ -488,6 +488,21 @@ class Filter(ABC):
         return out.reshape(data.shape), {key: v.reshape(lead + v.shape[1:])
                                          for key, v in info.items()}
 
+    @staticmethod
+    def _spectra_many_result(spectra, infos, lead, nr, return_info):
+        """For the ``compute_spectra_*_many`` methods (S4, 16.10.): spectra
+        (nt, nr + 1) back to lead + (nr + 1,); with return_info also the
+        per-wavenumber infos of compute(), stacked on a wavenumber axis right
+        after the leading axes: arrays lead + (nr, ...)."""
+        spectra = spectra.reshape(lead + (nr + 1,))
+        if not return_info:
+            return spectra
+        info = {}
+        for key in infos[0]:
+            arr = np.stack([inf[key] for inf in infos], axis=1)   # (nt, nr, ...)
+            info[key] = arr.reshape(lead + (nr,) + arr.shape[2:])
+        return spectra, info
+
     def __getstate__(self):
         # Only include names that start with '_'
         return {k: v for k, v in vars(self).items() if k.startswith("_")}
