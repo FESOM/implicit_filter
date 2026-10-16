@@ -493,10 +493,12 @@ def prepare_vcycle_preconditioner(*, ss, ii, jj, area, n_size, n, k,
     This is the data-independent half of :func:`solve_with_vcycle`: setup
     depends only on the operator -- mesh, stage ``(c1, c2)``, and scalar
     ``k`` -- never on the right-hand side being solved. Callers that need
-    to solve many right-hand sides through the *same* operator (e.g.
-    :func:`solve_with_vcycle_batch`'s ``jax.vmap`` over a time or depth
-    axis) call this once and reuse the returned preconditioner for every
-    one of them, instead of re-deriving it per solve.
+    to solve many right-hand sides through the *same* operator (e.g. a
+    ``jax.vmap`` over a time or depth axis) call this once and reuse the
+    returned preconditioner for every one of them, instead of re-deriving
+    it per solve. (The package's own batch path,
+    :func:`solve_with_vcycle_batch_checked`, passes the data from
+    :func:`_prepare_vcycle_data` into its compiled solve instead.)
 
     ``ss/ii/jj`` must be the PSD-convention stencil ``S = D^{-1} K`` (pass
     ``-ss`` for the lat-lon family). ``cache`` is the filter instance's
@@ -575,8 +577,9 @@ def solve_with_vcycle(*, ss, ii, jj, area, n_size, n, k, apply_A, b_pert,
     ``_RHS_ROUNDOFF_FLOOR * b_round`` is accepted without the relative test
     (variant (b), Lena 15.10., to be discussed with Simon and Kacper). The
     gate needs concrete residual norms, so it runs outside the compiled solve
-    and not under ``jax.vmap``; see :func:`solve_with_vcycle_batch` for the
-    batched counterpart, which forgoes it.
+    and not under ``jax.vmap``; the batched counterpart,
+    :func:`solve_with_vcycle_batch_checked`, applies the same gate per lane
+    after its vmapped solve.
 
     Returns ``x``, or with ``return_info=True`` ``(x, info)``, info = dict
     with ``iters`` (CG iterations, both passes), ``rel`` (true relative
@@ -635,47 +638,6 @@ def solve_with_vcycle(*, ss, ii, jj, area, n_size, n, k, apply_A, b_pert,
     return x
 
 
-def solve_with_vcycle_batch(*, ss, ii, jj, area, n_size, n, k, apply_A,
-                             b_pert_batch, x0_pert_batch, tol, maxiter,
-                             options, cache, tag, stage=None):
-    """Batched counterpart to :func:`solve_with_vcycle`.
-
-    Solves the same V-cycle-preconditioned system for a whole leading batch
-    of right-hand sides (e.g. time steps or depth levels) via ``jax.vmap``,
-    reusing one preconditioner (built once, outside the vmap, via
-    :func:`prepare_vcycle_preconditioner`) across every lane.
-
-    Unlike :func:`solve_with_vcycle`, this runs exactly one CG pass per
-    batch element with no adaptive retry-at-tighter-tolerance: that retry
-    needs a concrete (non-traced) residual norm to decide whether to rerun,
-    which isn't available under ``jax.vmap``. Check the residual yourself
-    afterwards if you need a convergence guarantee.
-
-    ``apply_A`` must depend only on its argument ``x`` (no per-lane state)
-    -- ``b_pert_batch``/``x0_pert_batch`` (shape ``(T, n_size)``, the latter
-    optional) are the only batched inputs.
-    """
-    import jax
-    from jax.scipy.sparse.linalg import cg
-
-    k = float(k)
-    M = prepare_vcycle_preconditioner(
-        ss=ss, ii=ii, jj=jj, area=area, n_size=n_size, n=n, k=k,
-        options=options, cache=cache, tag=tag, stage=stage)
-
-    area_j = jnp.asarray(np.asarray(area, dtype=np.float64))
-    apply_A_hat = lambda x: area_j * apply_A(x)
-
-    def solve_one(b_pert, x0_pert):
-        b_hat = area_j * b_pert
-        x, _ = cg(apply_A_hat, b_hat, x0=x0_pert, tol=tol, maxiter=maxiter, M=M)
-        return x
-
-    if x0_pert_batch is None:
-        return jax.vmap(lambda b: solve_one(b, None))(b_pert_batch)
-    return jax.vmap(solve_one)(b_pert_batch, x0_pert_batch)
-
-
 # ------------------------------------------------------------ batch (S3.2a)
 @jax.jit
 def _solve_hat_batch(apply_A, area, data, b_pert_b, x0_pert_b, tol, maxiter):
@@ -709,9 +671,8 @@ def solve_with_vcycle_batch_checked(*, ss, ii, jj, area, n_size, n, k, apply_A,
     Returns ``(x_b, records, errors)``: perturbations (B, N), one info dict
     per lane (keys as solve_with_vcycle's info; None for a failed lane) and
     ``{lane: SolverNotConvergedError}``. The caller decides whether to raise.
-    Replaces solve_with_vcycle_batch (Simon), which had no gate and
-    recompiled its CG loop on every call; that one stays until the LatLon
-    batch path is switched (plan step S3.3).
+    Replaces solve_with_vcycle_batch (Simon; removed 16.10., plan step
+    S3.3c), which had no gate and recompiled its CG loop on every call.
     """
     import math
 
