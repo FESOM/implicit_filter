@@ -674,3 +674,94 @@ def solve_with_vcycle_batch(*, ss, ii, jj, area, n_size, n, k, apply_A,
     if x0_pert_batch is None:
         return jax.vmap(lambda b: solve_one(b, None))(b_pert_batch)
     return jax.vmap(solve_one)(b_pert_batch, x0_pert_batch)
+
+
+# ------------------------------------------------------------ batch (S3.2a)
+@jax.jit
+def _solve_hat_batch(apply_A, area, data, b_pert_b, x0_pert_b, tol, maxiter):
+    """:func:`_solve_hat` for every lane of ``b_pert_b`` (B, N) at once via
+    ``jax.vmap``; operator, hierarchy and tol are shared, only the
+    right-hand side and the start (``x0_pert_b`` (B, N) or None) differ per
+    lane. Returns ``(x_b, rel_b, iters_b)``. Under vmap the CG loop runs
+    until the slowest lane has converged (finished lanes are frozen)."""
+    def one(b, x0):
+        return _solve_hat(apply_A, area, data, b, x0, tol, maxiter)
+    if x0_pert_b is None:
+        return jax.vmap(lambda b: one(b, None))(b_pert_b)
+    return jax.vmap(one)(b_pert_b, x0_pert_b)
+
+
+def solve_with_vcycle_batch_checked(*, ss, ii, jj, area, n_size, n, k, apply_A,
+                                    b_pert_b, x0_pert_b, b_norm_b, b_round_b, tol,
+                                    maxiter, options, cache, tag, stage=None):
+    """Batched :func:`solve_with_vcycle` with its gate decided per lane.
+
+    All lanes share one setup (``_prepare_vcycle_data``) and are solved
+    together by :func:`_solve_hat_batch`. The gate is that of
+    solve_with_vcycle, per lane: a non-finite right-hand side fails; the
+    solution is accepted at ``max(tol, _PRECISION_FLOOR * eps)`` or when
+    ``b_pert`` is at its rounding level (``b_norm_b <= _RHS_ROUNDOFF_FLOOR *
+    b_round_b``, variant b); otherwise this lane alone gets one warm-started
+    retry at tol/10 (the single-lane ``_solve_hat``), the better iterate is
+    kept, and if it still misses the lane fails. ``b_norm_b``/``b_round_b``
+    come from ``_stage_solve.stage_rhs_batch`` together with ``b_pert_b``.
+
+    Returns ``(x_b, records, errors)``: perturbations (B, N), one info dict
+    per lane (keys as solve_with_vcycle's info; None for a failed lane) and
+    ``{lane: SolverNotConvergedError}``. The caller decides whether to raise.
+    Replaces solve_with_vcycle_batch (Simon), which had no gate and
+    recompiled its CG loop on every call; that one stays until the LatLon
+    batch path is switched (plan step S3.3).
+    """
+    import math
+
+    from ._stage_solve import _RHS_ROUNDOFF_FLOOR
+    from .utils import _PRECISION_FLOOR, SolverNotConvergedError
+
+    k = float(k)
+    data = _prepare_vcycle_data(
+        ss=ss, ii=ii, jj=jj, area=area, n_size=n_size, n=n, k=k,
+        options=options, cache=cache, tag=tag, stage=stage)
+    if not isinstance(apply_A, Partial):
+        apply_A = Partial(apply_A)  # a pytree for jit; recompiles per call
+    area_j = jnp.asarray(np.asarray(area, dtype=np.float64))
+
+    x_b, rel_b, its_b = _solve_hat_batch(apply_A, area_j, data, b_pert_b, x0_pert_b,
+                                         tol, maxiter)
+    rel_b, its_b = np.asarray(rel_b), np.asarray(its_b)
+    b_norm_b, b_round_b = np.asarray(b_norm_b), np.asarray(b_round_b)
+    accept = max(tol, _PRECISION_FLOOR * float(jnp.finfo(b_pert_b.dtype).eps))
+
+    records, errors = [], {}
+    for t in range(b_pert_b.shape[0]):
+        details = [f"tag={tag}", f"n={n}",
+                   f"stage={stage}" if stage is not None else "stage=none", f"k={k}",
+                   f"lane={t}"]
+        if not math.isfinite(b_norm_b[t]):
+            errors[t] = SolverNotConvergedError(
+                "V-cycle-preconditioned CG: the right-hand side is not finite, "
+                "which happens when the input data contains NaN or inf -- or when "
+                "the filter scale k does. Replace non-finite values (e.g. with 0) "
+                "before filtering.", details)
+            records.append(None)
+            continue
+        roundoff_rhs = bool(b_norm_b[t] <= _RHS_ROUNDOFF_FLOOR * b_round_b[t])
+        rel, iters, retried = float(rel_b[t]), int(its_b[t]), False
+        # `not rel <= accept` rather than `rel > accept`: a NaN residual fails it.
+        if not (rel <= accept or roundoff_rhs):
+            first = rel
+            x2, rel2, iters2 = _solve_hat(apply_A, area_j, data, b_pert_b[t], x_b[t],
+                                          tol * 0.1, maxiter)
+            rel2, iters, retried = float(rel2), iters + int(iters2), True
+            if rel2 < rel:
+                x_b, rel = x_b.at[t].set(x2), rel2
+            if not rel <= accept:
+                errors[t] = SolverNotConvergedError(
+                    "V-cycle-preconditioned CG did not reach the requested "
+                    f"tolerance (achieved {rel:.3e} > {tol:.3e})",
+                    [f"first attempt: {first:.3e}", *details])
+                records.append(None)
+                continue
+        records.append({"iters": iters, "rel": rel, "retried": retried,
+                        "rhs_at_rounding": roundoff_rhs})
+    return x_b, records, errors

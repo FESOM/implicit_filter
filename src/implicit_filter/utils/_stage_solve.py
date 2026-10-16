@@ -211,3 +211,103 @@ def stage_solve_checked(tts, data, ii, jj, s_diag, x0_pert, *, c1, c2, precond,
     # verify returns x itself when it accepts it (and when the retry was not
     # better), so the common case keeps `out` unchanged.
     return out if x_checked is x else tts + x_checked
+
+
+# ------------------------------------------------------------ batch (S3.2a)
+# The vmap counterparts of stage_solve / stage_solve_checked for a batch of
+# fields ("lanes") that share one operator. Each is a module-level jit, so it
+# is compiled once per (batch shape, static arguments) and reused for every
+# k and every batch of that shape.
+
+@partial(jax.jit, static_argnames=("c1", "c2", "precond"))
+def stage_solve_batch(tts_b, data, ii, jj, s_diag, x0_pert_b, *, c1, c2, precond,
+                      tol, maxiter):
+    """:func:`stage_solve` for every lane of ``tts_b`` (shape (B, N)) at once
+    via ``jax.vmap``; ``x0_pert_b`` is (B, N) or None. Under vmap jax's CG
+    loop runs until the slowest lane has converged; finished lanes are
+    frozen (no further change), they only cost the idle work."""
+    def one(tts, x0):
+        return stage_solve(tts, data, ii, jj, s_diag, x0, c1=c1, c2=c2,
+                           precond=precond, tol=tol, maxiter=maxiter)
+    if x0_pert_b is None:
+        return jax.vmap(lambda tts: one(tts, None))(tts_b)
+    return jax.vmap(one)(tts_b, x0_pert_b)
+
+
+@jax.jit
+def stage_rhs_batch(tts_b, data, ii, jj, c1, c2):
+    """Per lane: the stage right-hand side ``b = z - A z`` (z = tts), its norm
+    and its rounding level (as :func:`rhs_rounding_level`, here traceable).
+    c1, c2 are traced: one compilation for all stages."""
+    def one(tts):
+        b = tts - apply_stage(data, ii, jj, c1, c2, tts)
+        b_round = jnp.finfo(tts.dtype).eps * jnp.linalg.norm(apply_stage(
+            jnp.abs(data), ii, jj, jnp.abs(c1), jnp.abs(c2), jnp.abs(tts)))
+        return b, jnp.linalg.norm(b), b_round
+    return jax.vmap(one)(tts_b)
+
+
+@jax.jit
+def stage_residual_batch(b_b, x_b, data, ii, jj, c1, c2):
+    """Per lane: ``||b - A x||`` of the stage system."""
+    return jax.vmap(lambda b, x: jnp.linalg.norm(
+        b - apply_stage(data, ii, jj, c1, c2, x)))(b_b, x_b)
+
+
+def stage_solve_batch_checked(tts_b, data, ii, jj, s_diag, x0_pert_b, *, c1, c2,
+                              precond, tol, maxiter, verify, context):
+    """:func:`stage_solve_batch` followed by the residual gate of
+    :func:`stage_solve_checked`, decided per lane.
+
+    The batched part computes, per lane, ``||b||``, the rounding level of b
+    and the true residual ``||b - A x||``. A lane is accepted when b is at
+    its rounding level (variant b) or when ``rel <= max(tol, 100 eps)``.
+    Every other lane goes alone through ``verify`` (the package gate:
+    non-finite b raises, else one warm-started retry at tol/10, keep the
+    better iterate, else raise) -- the same code as the single-field path,
+    run only for the few lanes that need it.
+
+    Returns ``(out_b, records, errors)``: the stage outputs (B, N), one
+    :func:`stage_record`-style dict per lane (None for a failed lane) and
+    ``{lane: SolverNotConvergedError}`` for the lanes that failed. The
+    caller decides whether to raise (on_fail).
+    """
+    from .utils import _PRECISION_FLOOR, SolverNotConvergedError
+
+    out_b = stage_solve_batch(tts_b, data, ii, jj, s_diag, x0_pert_b, c1=c1, c2=c2,
+                              precond=precond, tol=tol, maxiter=maxiter)
+    b_b, b_norm, b_round = stage_rhs_batch(tts_b, data, ii, jj, c1, c2)
+    res = np.asarray(stage_residual_batch(b_b, out_b - tts_b, data, ii, jj, c1, c2))
+    b_norm, b_round = np.asarray(b_norm), np.asarray(b_round)
+    accept = max(tol, _PRECISION_FLOOR * float(jnp.finfo(tts_b.dtype).eps))
+
+    records, errors = [], {}
+    apply_A = Partial(apply_stage, data, ii, jj, c1, c2)
+    d = 1.0 + c1 * s_diag + c2 * s_diag ** 2   # the Jacobi diagonal of stage_solve
+    M = None if precond == "none" else (lambda r: r / d)
+    for t in range(tts_b.shape[0]):
+        # `<=` fails for NaN, so a non-finite b goes to verify, which raises.
+        if b_norm[t] <= _RHS_ROUNDOFF_FLOOR * b_round[t]:
+            records.append({"rel": float(res[t] / b_norm[t]) if b_norm[t] > 0 else 0.0,
+                            "retried": False, "iters": -1, "rhs_at_rounding": True})
+            continue
+        rel = res[t] / b_norm[t]
+        if rel <= accept:
+            records.append({"rel": float(rel), "retried": False, "iters": -1,
+                            "rhs_at_rounding": False})
+            continue
+        x = out_b[t] - tts_b[t]
+        try:
+            x_checked = verify(apply_A, b_b[t], x, tol, maxiter, M, context)
+        except SolverNotConvergedError as err:
+            records.append(None)
+            errors[t] = err
+            continue
+        # verify returns x itself when its own (unbatched) residual accepts
+        # x after all -- the batched norm can differ in the last bits.
+        retried = x_checked is not x
+        if retried:
+            out_b = out_b.at[t].set(tts_b[t] + x_checked)
+        records.append(stage_record(apply_A, b_b[t], x_checked, retried=retried,
+                                    iters=-1, rhs_at_rounding=False))
+    return out_b, records, errors
