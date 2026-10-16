@@ -897,3 +897,186 @@ class LatLonFilter(Filter):
             ) / np.sum(selected_area)
 
         return spectra
+
+    # --------------------------------------------- spectra of many fields (S4b)
+    def _spectra_many_setup(self, fields, mask, demean, on_fail, batch_mode, chunk_size):
+        """Shared preparation of the two ``*_many`` methods: fields (each
+        (..., nx, ny), at least one leading axis) as float64 lanes (nt, n2d),
+        the flat mask and the area weights, demeaned per lane if asked."""
+        grid = (self._nx, self._ny)
+        if fields[0].ndim < 3 or any(f.shape != fields[0].shape for f in fields) \
+                or fields[0].shape[-2:] != grid:
+            raise ValueError(
+                f"data must be shaped (..., *{grid}) with at least one leading axis "
+                f"(and u, v alike); got {[f.shape for f in fields]}. Use the single-"
+                "snapshot compute_spectra_* methods for one field.")
+        self._check_batch_args(on_fail, batch_mode, chunk_size)
+        lead = fields[0].shape[:-2]
+        # Mask per grid point, as (nx, ny) or flat (n2d,), like k in compute().
+        mask = np.zeros(self._n2d, dtype=bool) if mask is None else np.reshape(mask, self._n2d)
+        not_mask = ~mask
+        selected_area = np.asarray(self._area)[not_mask]
+        lanes = [f.astype(np.float64, copy=True).reshape(-1, self._n2d) for f in fields]
+        if demean:
+            area_sum = np.sum(selected_area)
+            for w in lanes:
+                for t in range(w.shape[0]):
+                    w[t][not_mask] = w[t][not_mask] - np.sum(
+                        selected_area * w[t][not_mask]) / area_sum
+        return lead, mask, not_mask, selected_area, lanes
+
+    def compute_spectra_scalar_many(
+        self,
+        n: int,
+        k: Iterable | np.ndarray,
+        data: np.ndarray,
+        mask: np.ndarray | None = None,
+        *,
+        demean: bool = False,
+        vcycle_above: float | None = None,
+        batch_mode: str = "loop",
+        chunk_size: int | None = None,
+        on_fail: str = "raise",
+        return_info: bool = False,
+    ):
+        """
+        Scalar spectra for many snapshots, wavenumber-outer (S4b, 16.10.;
+        the lat-lon counterpart of TriangularFilter.compute_spectra_scalar_many).
+
+        Per snapshot the same as :meth:`compute_spectra_scalar` -- high-pass
+        filter, the result of one k as warm start of the next, area-weighted
+        variance outside the mask -- but all snapshots of one wavenumber go
+        through one :meth:`compute` call, so a V-cycle setup built for one k
+        serves every snapshot. With batch_mode='loop' (default) the spectra
+        are bit for bit those of compute_spectra_scalar per snapshot.
+
+        Parameters
+        ----------
+        data : np.ndarray
+            Scalar fields, shape (..., nx, ny) with at least one leading axis.
+        mask : np.ndarray, optional
+            True excludes a point from the spectra, shape (nx, ny) or (n2d,);
+            the same for every snapshot (it does not change the operator).
+        demean : bool
+            Remove the area-weighted mean of each snapshot first.
+        vcycle_above : float | None
+            As in TriangularFilter.compute_spectra_scalar_many: V-cycle for
+            filter scales 2 pi / k above this, Jacobi below; the
+            preconditioner in effect on entry is restored.
+        batch_mode, chunk_size, on_fail, return_info
+            Passed to :meth:`compute` (see there and
+            TriangularFilter.compute_spectra_scalar_many).
+
+        Returns
+        -------
+        np.ndarray
+            Shape (..., len(k) + 1): column 0 the area-weighted mean square of
+            each snapshot, columns 1.. the variance at each wavelength. With
+            ``return_info``: ``(spectra, info)``, info arrays
+            lead + (len(k), n_stages).
+        """
+        data = np.asarray(data)
+        lead, mask, not_mask, selected_area, (work,) = self._spectra_many_setup(
+            [data], mask, demean, on_fail, batch_mode, chunk_size)
+        nt, nr, grid = work.shape[0], len(k), (self._nx, self._ny)
+
+        spectra = np.zeros((nt, nr + 1))
+        for t in range(nt):
+            spectra[t, 0] = np.sum(selected_area * (np.square(work[t]))[not_mask]) / np.sum(
+                selected_area)
+
+        infos, x0 = [], None
+        pc_entry = self.get_preconditioner()
+        try:
+            for i in range(nr):
+                if vcycle_above is not None:
+                    want = "vcycle" if 2.0 * np.pi / float(np.max(k[i])) > vcycle_above else "jacobi"
+                    if self.get_preconditioner() != want:
+                        self.set_preconditioner(want)
+                res = self.compute(n, k[i], work.reshape((nt,) + grid), x0=x0,
+                                   batch_mode=batch_mode, chunk_size=chunk_size,
+                                   on_fail=on_fail, return_info=return_info)
+                filtered = res[0] if return_info else res
+                if return_info:
+                    infos.append(res[1])
+                # Warm start of the next k, as in compute_spectra_scalar; a
+                # failed (NaN) snapshot restarts from its data instead.
+                x0 = np.where(np.isnan(filtered), work.reshape((nt,) + grid), filtered)
+                filtered = filtered.reshape(nt, self._n2d)
+                for t in range(nt):
+                    ttu_diff = filtered[t] - work[t]
+                    ttu_diff[mask] = 0.0
+                    spectra[t, i + 1] = np.sum(
+                        selected_area * (np.square(ttu_diff))[not_mask]) / np.sum(selected_area)
+        finally:
+            if self.get_preconditioner() != pc_entry:
+                self.set_preconditioner(pc_entry)
+
+        return self._spectra_many_result(spectra, infos, lead, nr, return_info)
+
+    def compute_spectra_velocity_many(
+        self,
+        n: int,
+        k: Iterable | np.ndarray,
+        ux: np.ndarray,
+        vy: np.ndarray,
+        mask: np.ndarray | None = None,
+        *,
+        demean: bool = False,
+        vcycle_above: float | None = None,
+        batch_mode: str = "loop",
+        chunk_size: int | None = None,
+        on_fail: str = "raise",
+        return_info: bool = False,
+    ):
+        """
+        Kinetic-energy spectra for many snapshots, wavenumber-outer (S4b;
+        the lat-lon counterpart of
+        TriangularFilter.compute_spectra_velocity_many). Per snapshot as
+        :meth:`compute_spectra_velocity`; u and v of all snapshots are two
+        fields each of one batch (same operator), filtered in one
+        :meth:`compute` call per wavenumber. Arguments as in
+        :meth:`compute_spectra_scalar_many`; ``ux``, ``vy`` of equal shape
+        (..., nx, ny). ``info`` arrays: lead + (len(k), 2, n_stages).
+        """
+        ux, vy = np.asarray(ux), np.asarray(vy)
+        lead, mask, not_mask, selected_area, (uw, vw) = self._spectra_many_setup(
+            [ux, vy], mask, demean, on_fail, batch_mode, chunk_size)
+        nt, nr, grid = uw.shape[0], len(k), (self._nx, self._ny)
+        uv = np.stack([uw, vw], axis=1)                    # lanes (nt, 2, n2d)
+
+        spectra = np.zeros((nt, nr + 1))
+        for t in range(nt):
+            spectra[t, 0] = np.sum(
+                selected_area * (np.square(uw[t]) + np.square(vw[t]))[not_mask]
+            ) / np.sum(selected_area)
+
+        infos, x0 = [], None
+        pc_entry = self.get_preconditioner()
+        try:
+            for i in range(nr):
+                if vcycle_above is not None:
+                    want = "vcycle" if 2.0 * np.pi / float(np.max(k[i])) > vcycle_above else "jacobi"
+                    if self.get_preconditioner() != want:
+                        self.set_preconditioner(want)
+                res = self.compute(n, k[i], uv.reshape((nt, 2) + grid), x0=x0,
+                                   batch_mode=batch_mode, chunk_size=chunk_size,
+                                   on_fail=on_fail, return_info=return_info)
+                filtered = res[0] if return_info else res
+                if return_info:
+                    infos.append(res[1])
+                x0 = np.where(np.isnan(filtered), uv.reshape((nt, 2) + grid), filtered)
+                filtered = filtered.reshape(nt, 2, self._n2d)
+                for t in range(nt):
+                    ttu_diff = filtered[t, 0] - uw[t]
+                    ttv_diff = filtered[t, 1] - vw[t]
+                    ttu_diff[mask] = 0.0
+                    ttv_diff[mask] = 0.0
+                    spectra[t, i + 1] = np.sum(
+                        selected_area * (np.square(ttu_diff) + np.square(ttv_diff))[not_mask]
+                    ) / np.sum(selected_area)
+        finally:
+            if self.get_preconditioner() != pc_entry:
+                self.set_preconditioner(pc_entry)
+
+        return self._spectra_many_result(spectra, infos, lead, nr, return_info)
