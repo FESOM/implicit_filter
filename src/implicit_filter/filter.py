@@ -285,6 +285,209 @@ class Filter(ABC):
         """
         pass
 
+    # ------------------------------------------------------------- batching
+    # Shared by TriangularFilter and LatLonFilter (plan step S3.3a, 16.10.):
+    # everything about a batch of fields ("lanes") that does not depend on
+    # the operator. A subclass supplies the single-field solve (solve_lane)
+    # and the vmapped solve of a chunk of lanes (solve_chunk).
+
+    @staticmethod
+    def _check_batch_args(on_fail, batch_mode, chunk_size):
+        """ValueError for an unknown on_fail / batch_mode or a bad chunk_size."""
+        if on_fail not in ("raise", "nan"):
+            raise ValueError(f"on_fail={on_fail!r} is not valid; expected 'raise' or 'nan'")
+        if batch_mode not in ("loop", "vmap"):
+            raise ValueError(f"batch_mode={batch_mode!r} is not valid; expected 'loop' or 'vmap'")
+        if chunk_size is not None and (int(chunk_size) != chunk_size or chunk_size < 1):
+            raise ValueError(f"chunk_size must be a positive integer or None, got {chunk_size!r}")
+
+    @staticmethod
+    def _check_batch_input(ttu, on_fail):
+        """Indices of lanes with NaN/inf in ``ttu`` (B, n_size); raises
+        SolverNotConvergedError for on_fail='raise'.
+
+        Checked for all lanes before solving any of them: a NaN found in
+        lane 900 should not cost the solves of lanes 0-899. NaN in model
+        output usually marks land or points below the bottom; such points
+        belong in the filter's mask, and levels with different masks need
+        different operators (one filter instance per level).
+        """
+        from implicit_filter.utils.utils import SolverNotConvergedError
+
+        n_lanes = ttu.shape[0]
+        bad = np.flatnonzero(~np.isfinite(ttu).reshape(n_lanes, -1).all(axis=1))
+        if bad.size and on_fail == "raise":
+            raise SolverNotConvergedError(
+                f"{bad.size} of {n_lanes} batch lanes contain NaN or inf "
+                f"(lanes {bad[:10].tolist()}{' ...' if bad.size > 10 else ''}). "
+                "Replace non-finite values (e.g. with 0) before filtering and use "
+                "the mask to exclude those points. If they mark points below the "
+                "bottom, the lanes (depth levels) differ in their mask and cannot "
+                "share one operator: filter each level with its own filter "
+                "instance, prepared with that level's mask.",
+                [f"lanes={bad.tolist()}"])
+        return bad
+
+    @staticmethod
+    def _warn_failed_lanes(failed, n_lanes):
+        """One RuntimeWarning listing the lanes set to NaN (on_fail='nan')."""
+        import warnings
+
+        if failed:
+            # stacklevel 7: compute -> _filter_lanes -> solve -> the subclass's
+            # _compute_batch(_loop) -> _batch_* -> here, so that the warning
+            # points at the caller of compute().
+            warnings.warn(
+                f"{len(failed)} of {n_lanes} batch lanes could not be filtered and "
+                f"were set to NaN (on_fail='nan'): lanes {failed[:10]}"
+                f"{' ...' if len(failed) > 10 else ''}",
+                RuntimeWarning, stacklevel=7)
+
+    @staticmethod
+    def _single_info(records, n_stages):
+        """``info`` of a single field: the stage records as arrays of shape
+        (n_stages,), ``failed`` as a 0-d array (always False)."""
+        from implicit_filter.utils._stage_solve import stack_stage_info
+        return {key: v[0] for key, v in stack_stage_info([records], n_stages).items()}
+
+    def _batch_loop(self, solve_lane, n_stages, ttu, x0, on_fail, return_info):
+        """
+        Batch of fields through the single-field path, one field at a time.
+
+        ``solve_lane(field, x0, info)`` is the subclass's single-field solve
+        (``info``: None or a list it appends one record per stage to), so each
+        result is bit for bit what ``compute`` returns for that field alone:
+        same residual gate per stage, same retry, same compiled solves (no
+        recompilation across lanes). Nothing runs in parallel across lanes;
+        this is the reference for the vmap path and the low-memory way to
+        batch (plan step S3.1, Lena 16.10.).
+
+        Parameters
+        ----------
+        ttu : np.ndarray, shape (B, n_size)
+            Lanes, already flattened by :meth:`_filter_lanes`.
+        x0 : np.ndarray, shape (B, n_size), optional
+            Warm start per lane.
+        on_fail : {'raise', 'nan'}
+            What a lane that cannot be filtered does -- a lane with NaN/inf
+            in its data, or one whose solve misses the tolerance after the
+            retry. 'raise': SolverNotConvergedError naming the lane(s).
+            'nan': the lane is returned as NaN and one RuntimeWarning lists
+            all such lanes; the other lanes are unaffected.
+        return_info : bool
+            Also return the per-stage records of every lane, stacked by
+            :func:`implicit_filter.utils._stage_solve.stack_stage_info`.
+
+        Returns
+        -------
+        np.ndarray, shape (B, n_size)
+            Or ``(out, info)`` with ``return_info``: info arrays of shape
+            (B, n_stages), ``failed`` of shape (B,).
+        """
+        from implicit_filter.utils._stage_solve import stack_stage_info
+        from implicit_filter.utils.utils import SolverNotConvergedError
+
+        n_lanes = ttu.shape[0]
+        bad = self._check_batch_input(ttu, on_fail)
+
+        nan_lane = np.full(ttu.shape[1:], np.nan, dtype=np.result_type(ttu.dtype, np.float32))
+        bad_set = set(bad.tolist())
+        results, failed, lane_infos = [], [], []
+        for t in range(n_lanes):
+            if t in bad_set:            # on_fail == 'nan' here
+                results.append(nan_lane)
+                failed.append(t)
+                lane_infos.append(None)
+                continue
+            lane_info = [] if return_info else None
+            try:
+                results.append(solve_lane(ttu[t], None if x0 is None else x0[t], lane_info))
+            except SolverNotConvergedError as err:
+                if on_fail == "raise":
+                    raise SolverNotConvergedError(
+                        f"batch lane {t} of {n_lanes}: {err}",
+                        [f"lane={t}", *err.errors]) from err
+                results.append(nan_lane)
+                failed.append(t)
+                lane_info = None        # drop the records of stages before the failure
+            lane_infos.append(lane_info)
+
+        self._warn_failed_lanes(failed, n_lanes)
+        if return_info:
+            return np.stack(results), stack_stage_info(lane_infos, n_stages)
+        return np.stack(results)
+
+    def _batch_vmap(self, solve_chunk, n_stages, ttu, x0, on_fail, return_info, chunk_size):
+        """
+        Batch of fields solved together, chunk by chunk (batch_mode='vmap',
+        plan step S3.2a, 16.10.).
+
+        Same contract as :meth:`_batch_loop`. ``solve_chunk(ttu_c, x0_c,
+        skip)`` is the subclass's vmapped solve of one chunk of lanes; it gets
+        the lanes already known to fail (``skip``, non-finite input) and
+        returns ``(out, records, errors)``: the chunk's fields (NaN for failed
+        lanes), one list of stage records per lane (None if failed) and
+        ``{lane: SolverNotConvergedError}`` for lanes that failed in a stage.
+        Results agree with the loop to rounding, not bit for bit (batched
+        reductions).
+
+        chunk_size : int, optional
+            At most this many lanes are solved together (memory: every lane
+            holds its own CG and V-cycle vectors). None: all at once. A last,
+            smaller chunk is a new array shape and compiles once more.
+        """
+        from implicit_filter.utils._stage_solve import stack_stage_info
+        from implicit_filter.utils.utils import SolverNotConvergedError
+
+        n_lanes = ttu.shape[0]
+        bad = self._check_batch_input(ttu, on_fail)
+        step = n_lanes if chunk_size is None else int(chunk_size)
+
+        outs, lane_infos, errors = [], [], {}
+        for start in range(0, n_lanes, step):
+            stop = min(start + step, n_lanes)
+            skip = np.zeros(stop - start, dtype=bool)
+            skip[bad[(bad >= start) & (bad < stop)] - start] = True
+            out_c, recs_c, errs_c = solve_chunk(
+                ttu[start:stop], None if x0 is None else x0[start:stop], skip)
+            outs.append(out_c)
+            lane_infos += recs_c
+            errors.update({start + t: err for t, err in errs_c.items()})
+
+        if errors and on_fail == "raise":
+            t = min(errors)
+            err = errors[t]
+            raise SolverNotConvergedError(
+                f"batch lane {t} of {n_lanes}: {err}", [f"lane={t}", *err.errors]) from err
+        failed = sorted(set(bad.tolist()) | set(errors))
+        self._warn_failed_lanes(failed, n_lanes)
+        out = np.concatenate(outs)
+        if return_info:
+            return out, stack_stage_info(lane_infos, n_stages)
+        return out
+
+    @staticmethod
+    def _filter_lanes(data, x0, field_shape, solve, return_info):
+        """The batch part of ``compute``: ``data`` of shape (..., *field_shape)
+        becomes lanes (B, prod(field_shape)), ``solve(lanes, x0_lanes)`` (the
+        subclass's loop or vmap path) filters them, and the result -- and
+        ``info``, whose arrays get the leading shape -- is put back into the
+        shape of ``data``. ``x0`` must have the shape of ``data``."""
+        n_field = int(np.prod(field_shape))
+        lead = data.shape[:data.ndim - len(field_shape)]
+        x0_lanes = None
+        if x0 is not None:
+            x0 = np.asarray(x0)
+            if x0.shape != data.shape:
+                raise ValueError(f"x0 must have the shape of data {data.shape}, got {x0.shape}")
+            x0_lanes = x0.reshape(-1, n_field)
+        res = solve(data.reshape(-1, n_field), x0_lanes)
+        if not return_info:
+            return res.reshape(data.shape)
+        out, info = res
+        return out.reshape(data.shape), {key: v.reshape(lead + v.shape[1:])
+                                         for key, v in info.items()}
+
     def __getstate__(self):
         # Only include names that start with '_'
         return {k: v for k, v in vars(self).items() if k.startswith("_")}
