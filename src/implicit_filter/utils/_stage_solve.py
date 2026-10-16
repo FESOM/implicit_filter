@@ -22,6 +22,7 @@ from functools import partial
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.scipy.sparse.linalg import cg
 from jax.tree_util import Partial
 
@@ -117,8 +118,46 @@ def rhs_rounding_level(tts, data, ii, jj, c1, c2):
         apply_stage(jnp.abs(data), ii, jj, abs(c1), abs(c2), jnp.abs(tts))))
 
 
+def stage_record(apply_A, b, x, *, retried, iters, rhs_at_rounding):
+    """One stage's entry of ``compute(..., return_info=True)``: the true
+    relative residual ``||b - A x|| / ||b||`` (0 for ``b = 0``) of the stage
+    system in perturbation form, whether the tol/10 retry ran, the CG
+    iterations (-1 where the solver does not count them: jax's cg on the
+    Jacobi/none path) and whether ``b`` was accepted at its rounding level
+    (variant b; ``rel`` is meaningless then)."""
+    b_norm = float(jnp.linalg.norm(b))
+    rel = float(jnp.linalg.norm(b - apply_A(x))) / b_norm if b_norm > 0 else 0.0
+    return {"rel": rel, "retried": bool(retried), "iters": int(iters),
+            "rhs_at_rounding": bool(rhs_at_rounding)}
+
+
+INFO_KEYS = ("rel", "retried", "iters", "rhs_at_rounding")
+
+
+def stack_stage_info(lanes, n_stages):
+    """Per-lane lists of stage records (``_compute(..., info=[])``; None for a
+    lane that failed with on_fail='nan') as arrays of shape (B, n_stages),
+    plus ``failed`` of shape (B,). A failed lane has rel NaN, iters -1 and
+    both flags False."""
+    n_lanes = len(lanes)
+    out = {"rel": np.full((n_lanes, n_stages), np.nan),
+           "retried": np.zeros((n_lanes, n_stages), dtype=bool),
+           "iters": np.full((n_lanes, n_stages), -1, dtype=np.int64),
+           "rhs_at_rounding": np.zeros((n_lanes, n_stages), dtype=bool),
+           "failed": np.array([lane is None for lane in lanes], dtype=bool)}
+    for t, lane in enumerate(lanes):
+        if lane is None:
+            continue
+        # Every stage appends exactly one record; anything else is a bug.
+        assert len(lane) == n_stages, (len(lane), n_stages)
+        for s, rec in enumerate(lane):
+            for key in INFO_KEYS:
+                out[key][t, s] = rec[key]
+    return out
+
+
 def stage_solve_checked(tts, data, ii, jj, s_diag, x0_pert, *, c1, c2, precond,
-                        tol, maxiter, verify, context):
+                        tol, maxiter, verify, context, info=None):
     """:func:`stage_solve` followed by the residual gate of the package.
 
     ``verify`` is ``utils.verify_cg_convergence`` (origin/elements, merged
@@ -135,6 +174,10 @@ def stage_solve_checked(tts, data, ii, jj, s_diag, x0_pert, *, c1, c2, precond,
     Returns the output of the stage: the very array stage_solve returned when
     the gate accepts its solution (bit for bit as without the gate), else
     ``tts + x`` of the retried solution.
+
+    ``info`` (optional list): one :func:`stage_record` is appended. It costs
+    one extra operator application for the residual; the output is the same
+    with or without it.
     """
     out = stage_solve(tts, data, ii, jj, s_diag, x0_pert, c1=c1, c2=c2,
                       precond=precond, tol=tol, maxiter=maxiter)
@@ -152,11 +195,19 @@ def stage_solve_checked(tts, data, ii, jj, s_diag, x0_pert, *, c1, c2, precond,
     # with the normalisation of the stopping test (||z|| vs ||z - A z||).
     b_round = rhs_rounding_level(tts, data, ii, jj, c1, c2)
     if float(jnp.linalg.norm(b)) <= _RHS_ROUNDOFF_FLOOR * b_round:
+        if info is not None:
+            info.append(stage_record(apply_A, b, out - tts, retried=False, iters=-1,
+                                     rhs_at_rounding=True))
         return out          # NaN fails this comparison and goes to the gate
     d = 1.0 + c1 * s_diag + c2 * s_diag ** 2   # the Jacobi diagonal of stage_solve
     M = None if precond == "none" else (lambda r: r / d)
     x = out - tts
     x_checked = verify(apply_A, b, x, tol, maxiter, M, context)
+    if info is not None:
+        # verify returns x itself only when it accepts x without a retry
+        # (a retry that is not better and still misses raises instead).
+        info.append(stage_record(apply_A, b, x_checked, retried=x_checked is not x,
+                                 iters=-1, rhs_at_rounding=False))
     # verify returns x itself when it accepts it (and when the retry was not
     # better), so the common case keeps `out` unchanged.
     return out if x_checked is x else tts + x_checked

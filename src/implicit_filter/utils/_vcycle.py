@@ -580,7 +580,9 @@ def solve_with_vcycle(*, ss, ii, jj, area, n_size, n, k, apply_A, b_pert,
 
     Returns ``x``, or with ``return_info=True`` ``(x, info)``, info = dict
     with ``iters`` (CG iterations, both passes), ``rel`` (true relative
-    residual of the returned x) and ``retried`` (bool).
+    residual of the returned x), ``retried`` (bool) and ``rhs_at_rounding``
+    (bool: ``b_pert`` within the rounding level ``b_round``; ``rel`` is
+    meaningless then) -- the keys of ``_stage_solve.stage_record``.
     """
     import math
 
@@ -628,7 +630,8 @@ def solve_with_vcycle(*, ss, ii, jj, area, n_size, n, k, apply_A, b_pert,
                 f"tolerance (achieved {rel:.3e} > {tol:.3e})",
                 [f"first attempt: {first:.3e}", *details])
     if return_info:
-        return x, {"iters": iters, "rel": rel, "retried": retried}
+        return x, {"iters": iters, "rel": rel, "retried": retried,
+                   "rhs_at_rounding": bool(roundoff_rhs)}
     return x
 
 

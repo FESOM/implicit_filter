@@ -44,7 +44,7 @@ from jax.scipy.sparse.linalg import cg
 from implicit_filter.filter import Filter
 from jax.tree_util import Partial
 from implicit_filter.utils._stage_solve import (
-    apply_stage, rhs_rounding_level, stage_solve_checked)
+    apply_stage, rhs_rounding_level, stack_stage_info, stage_solve_checked)
 
 
 class TriangularFilter(Filter):
@@ -170,7 +170,7 @@ class TriangularFilter(Filter):
         )
 
     def _compute(self, n, kl, ttu, gamma=2.0, x0=None, tol=1e-6, maxiter=150000,
-                 is_elem=None) -> np.ndarray:
+                 is_elem=None, info=None) -> np.ndarray:
         """
         Solve the implicit filter system, stage by stage.
 
@@ -180,6 +180,10 @@ class TriangularFilter(Filter):
         ``(I + c1*S + c2*S**2) x = b`` in perturbation form, and the output of
         one stage is the input of the next. For n = 1, 2 there is a single
         stage and this reduces to the original single-system formula.
+
+        ``info`` (optional list, S3.1b): each stage appends one record
+        (:func:`implicit_filter.utils._stage_solve.stage_record` keys); the
+        result is the same with or without it.
         """
         # jax_enable_x64 is on, so Smat1_diag below (built from a bare
         # jnp.zeros, no dtype) is float64 regardless of ttu's dtype; solving
@@ -254,7 +258,11 @@ class TriangularFilter(Filter):
                     apply_A=apply_A, b_pert=ttw, x0_pert=x0_pert,
                     tol=tol, maxiter=maxiter, options=self.preconditioner_options,
                     cache=self.vcycle_cache, tag="elem" if is_elem else "node",
-                    b_round=rhs_rounding_level(tts, data, ii, jj, c1, c2))
+                    b_round=rhs_rounding_level(tts, data, ii, jj, c1, c2),
+                    return_info=info is not None)
+                if info is not None:
+                    sol, stage_info = sol
+                    info.append(stage_info)
                 tts = sol + tts  # add the perturbation back; input of the next stage
             else:
                 # Compiled once per (system shape, c1, c2, preconditioner,
@@ -271,12 +279,14 @@ class TriangularFilter(Filter):
                     c1=c1, c2=c2,
                     precond="none" if self.get_preconditioner() == "none" else "jacobi",
                     tol=tol, maxiter=maxiter, verify=verify_cg_convergence,
-                    context="Solver has not converged without metric terms")
+                    context="Solver has not converged without metric terms",
+                    info=info)
 
         return np.array(tts, dtype=input_dtype)
 
     def _compute_batch_loop(self, n, kl, ttu, gamma=2.0, x0=None, tol=1e-6,
-                            maxiter=150000, is_elem=None, on_fail="raise") -> np.ndarray:
+                            maxiter=150000, is_elem=None, on_fail="raise",
+                            return_info=False):
         """
         Batch of fields through the single-field path, one field at a time.
 
@@ -299,10 +309,15 @@ class TriangularFilter(Filter):
             retry. 'raise': SolverNotConvergedError naming the lane(s).
             'nan': the lane is returned as NaN and one RuntimeWarning lists
             all such lanes; the other lanes are unaffected.
+        return_info : bool
+            Also return the per-stage records of every lane, stacked by
+            :func:`implicit_filter.utils._stage_solve.stack_stage_info`.
 
         Returns
         -------
         np.ndarray, shape (B, n_size)
+            Or ``(out, info)`` with ``return_info``: info arrays of shape
+            (B, n_stages), ``failed`` of shape (B,).
         """
         ttu = np.asarray(ttu)
         n_lanes = ttu.shape[0]
@@ -326,16 +341,18 @@ class TriangularFilter(Filter):
 
         nan_lane = np.full(ttu.shape[1:], np.nan, dtype=np.result_type(ttu.dtype, np.float32))
         bad_set = set(bad.tolist())
-        results, failed = [], []
+        results, failed, lane_infos = [], [], []
         for t in range(n_lanes):
             if t in bad_set:            # on_fail == 'nan' here
                 results.append(nan_lane)
                 failed.append(t)
+                lane_infos.append(None)
                 continue
+            lane_info = [] if return_info else None
             try:
                 results.append(self._compute(
                     n, kl, ttu[t], gamma=gamma, x0=None if x0 is None else x0[t],
-                    tol=tol, maxiter=maxiter, is_elem=is_elem))
+                    tol=tol, maxiter=maxiter, is_elem=is_elem, info=lane_info))
             except SolverNotConvergedError as err:
                 if on_fail == "raise":
                     raise SolverNotConvergedError(
@@ -343,6 +360,8 @@ class TriangularFilter(Filter):
                         [f"lane={t}", *err.errors]) from err
                 results.append(nan_lane)
                 failed.append(t)
+                lane_info = None        # drop the records of stages before the failure
+            lane_infos.append(lane_info)
 
         if failed:
             warnings.warn(
@@ -350,6 +369,8 @@ class TriangularFilter(Filter):
                 f"were set to NaN (on_fail='nan'): lanes {failed[:10]}"
                 f"{' ...' if len(failed) > 10 else ''}",
                 RuntimeWarning, stacklevel=3)
+        if return_info:
+            return np.stack(results), stack_stage_info(lane_infos, len(filter_stages(n, gamma)))
         return np.stack(results)
 
     def _compute_batch(self, n, kl, ttu, gamma=2.0, x0=None, tol=1e-6, maxiter=150000,
@@ -576,7 +597,7 @@ class TriangularFilter(Filter):
     def compute(self, n: int, k: float | np.ndarray, data: np.ndarray,
                 x0: np.ndarray | None = None, on: str | None = None, *,
                 highpass: bool = True, gamma: float | None = None,
-                on_fail: str = "raise") -> np.ndarray:
+                on_fail: str = "raise", return_info: bool = False):
         """
         Apply filter to scalar field on triangular mesh.
 
@@ -619,11 +640,28 @@ class TriangularFilter(Filter):
             SolverNotConvergedError naming the field's flat index. 'nan': that
             field is returned as NaN, with one RuntimeWarning listing all
             such fields. A single field always raises.
+        return_info : bool, optional
+            Also return solver diagnostics (default False; the filtered
+            field is the same either way). Costs one extra operator
+            application per Jacobi stage and field.
 
         Returns
         -------
         np.ndarray
             Filtered scalar field(s), same shape as `data`.
+        dict
+            Only with ``return_info=True``, as ``(field, info)``. With
+            ``lead = data.shape[:-1]`` (``()`` for a single field) and S the
+            number of filter stages (1 for n <= 2, 2 for n = 3, 4):
+            ``rel`` (lead + (S,), float): true relative residual
+            ``||b - A x|| / ||b||`` of each stage system; ``retried``
+            (bool): the tol/10 retry ran; ``iters`` (int): CG iterations of
+            a V-cycle stage, -1 where jax's cg does not count them
+            (Jacobi/none); ``rhs_at_rounding`` (bool): the stage's
+            right-hand side was at its rounding level and accepted without
+            the residual test (``rel`` is meaningless then); ``failed``
+            (lead, bool): field set to NaN by ``on_fail='nan'`` (its
+            ``rel`` is NaN, ``iters`` -1).
 
         Raises
         ------
@@ -631,8 +669,9 @@ class TriangularFilter(Filter):
             If filter order n < 1, if ``data`` is a scalar, if ``x0`` or
             ``k`` do not match the shape of ``data`` or of one field, if
             ``on_fail`` is unrecognised, if ``on`` is unrecognised or
-            disagrees with the trailing size of ``data``, or if a batch is
-            requested together with full metric filtering (nodes or elements).
+            disagrees with the trailing size of ``data``, or if a batch or
+            ``return_info`` is requested together with full metric filtering
+            (nodes or elements).
         SolverNotConvergedError
             If a solve does not converge or the data is not finite (for a
             batch only with ``on_fail='raise'``).
@@ -653,6 +692,10 @@ class TriangularFilter(Filter):
             raise ValueError("Coupled full metric filtering not supported for elements. Please use full=False or switch to nodal filtering.")
 
         if self._full and not is_elem:
+            if return_info:
+                raise ValueError(
+                    "return_info is not available with full metric filtering "
+                    "(full=True in prepare()).")
             if batched:
                 raise ValueError(
                     "Batch filtering is not supported together with full metric "
@@ -662,7 +705,14 @@ class TriangularFilter(Filter):
             return np.array(self._compute_full(n, k, data, gamma=g, x0=x0))
 
         if not batched:
-            return np.array(self._compute(n, k, data, gamma=g, x0=x0, is_elem=is_elem))
+            if not return_info:
+                return np.array(self._compute(n, k, data, gamma=g, x0=x0, is_elem=is_elem))
+            records = []
+            out = np.array(self._compute(n, k, data, gamma=g, x0=x0, is_elem=is_elem,
+                                         info=records))
+            # One lane of shape (1, S) -> (S,), failed -> ().
+            return out, {key: v[0] for key, v in
+                         stack_stage_info([records], len(filter_stages(n, g))).items()}
 
         # Batch: all leading axes become one lane axis, restored on return.
         n_size = data.shape[-1]
@@ -676,9 +726,15 @@ class TriangularFilter(Filter):
             if x0.shape != data.shape:
                 raise ValueError(f"x0 must have the shape of data {data.shape}, got {x0.shape}")
             x0_lanes = x0.reshape(-1, n_size)
-        out = self._compute_batch_loop(n, k, data.reshape(-1, n_size), gamma=g,
-                                       x0=x0_lanes, is_elem=is_elem, on_fail=on_fail)
-        return out.reshape(data.shape)
+        res = self._compute_batch_loop(n, k, data.reshape(-1, n_size), gamma=g,
+                                       x0=x0_lanes, is_elem=is_elem, on_fail=on_fail,
+                                       return_info=return_info)
+        if not return_info:
+            return res.reshape(data.shape)
+        out, info = res
+        lead = data.shape[:-1]
+        return out.reshape(data.shape), {key: v.reshape(lead + v.shape[1:])
+                                         for key, v in info.items()}
 
     def prepare(
         self,

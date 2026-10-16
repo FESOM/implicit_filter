@@ -103,3 +103,74 @@ def test_shape_and_argument_errors(bad):
             filt.compute(2, 8.0, data, on_fail="skip")
         else:
             filt.compute(2, 8.0, np.float64(1.0))
+
+
+# ------------------------------------------------- return_info (S3.1b, 16.10.)
+from implicit_filter.utils.utils import filter_stages, get_gamma  # noqa: E402
+
+
+@pytest.mark.parametrize("precond", ["jacobi", "vcycle"])
+@pytest.mark.parametrize("lead", [(), (2, 3)])
+def test_info_does_not_change_the_result(precond, lead):
+    filt, n2d, _ = build_filter()
+    filt.set_preconditioner(precond)
+    data = np.random.default_rng(6).normal(size=lead + (n2d,))
+    y_info, info = filt.compute(4, 2.0, data, return_info=True)
+    np.testing.assert_array_equal(y_info, filt.compute(4, 2.0, data))
+    S = len(filter_stages(4, get_gamma(True, None)))
+    for key in ("rel", "retried", "iters", "rhs_at_rounding"):
+        assert info[key].shape == lead + (S,), key
+    assert info["failed"].shape == lead and not info["failed"].any()
+
+
+@pytest.mark.parametrize("precond", ["jacobi", "vcycle"])
+def test_info_values(precond):
+    """n = 3: one linear stage (c2 = 0, always Jacobi: iters -1) and one
+    quadratic stage (V-cycle: iters > 0). Every stage meets tol = 1e-6."""
+    filt, n2d, _ = build_filter()
+    filt.set_preconditioner(precond)
+    data = np.random.default_rng(7).normal(size=(3, n2d))
+    _, info = filt.compute(3, 2.0, data, return_info=True)
+    quad = np.array([c2 != 0.0 for _, c2 in filter_stages(3, get_gamma(True, None))])
+    counted = quad if precond == "vcycle" else np.zeros_like(quad)
+    assert (info["iters"][:, counted] > 0).all()
+    assert (info["iters"][:, ~counted] == -1).all()
+    assert (info["rel"] <= 1e-6).all() and (info["rel"] > 0).all()
+    assert not info["rhs_at_rounding"].any()
+
+
+def test_info_rel_matches_independent_residual():
+    """n = 2 (one stage), Jacobi: rel recomputed with scipy from the filter's
+    stencil, A = I + c1 S + c2 S^2, b = d - A d, x = y - d."""
+    import scipy.sparse as sp
+    filt, n2d, _ = build_filter()
+    d = np.random.default_rng(8).normal(size=n2d)
+    k = 2.0
+    y, info = filt.compute(2, k, d, return_info=True)
+    (c1, c2), = filter_stages(2, get_gamma(True, None))
+    S = sp.csr_matrix((np.asarray(filt._ss) / k ** 2,
+                       (np.asarray(filt._ii), np.asarray(filt._jj))), shape=(n2d, n2d))
+    A = sp.identity(n2d) + c1 * S + c2 * (S @ S)
+    b = d - A @ d
+    rel = np.linalg.norm(b - A @ (y - d)) / np.linalg.norm(b)
+    # Two ways of rounding a residual of ~1e-7 relative: agree to ~1e-8 of it.
+    np.testing.assert_allclose(info["rel"][0], rel, rtol=1e-4)
+
+
+@pytest.mark.parametrize("precond", ["jacobi", "vcycle"])
+def test_info_constant_field_is_at_rounding(precond):
+    filt, n2d, _ = build_filter()
+    filt.set_preconditioner(precond)
+    _, info = filt.compute(2, 2.0, np.full(n2d, 5.0), return_info=True)
+    assert info["rhs_at_rounding"].all()
+
+
+def test_info_failed_lane():
+    filt, n2d, _ = build_filter()
+    data = np.random.default_rng(9).normal(size=(3, n2d))
+    data[1, 0] = np.nan
+    with pytest.warns(RuntimeWarning):
+        out, info = filt.compute(2, 2.0, data, on_fail="nan", return_info=True)
+    np.testing.assert_array_equal(info["failed"], [False, True, False])
+    assert np.isnan(info["rel"][1]).all() and (info["iters"][1] == -1).all()
+    assert np.isfinite(info["rel"][[0, 2]]).all()
